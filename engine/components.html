@@ -1,0 +1,858 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Liquid Glass — Components</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!--
+    FULL PAGE BUILT FROM LiquidGlassUI COMPONENTS (glass-components.js) over a
+    seeded procedural background (assets/backgrounds.js).
+
+    URL params:
+      ?seed=7           PRNG seed for the background (deterministic screenshots)
+      ?bg=coral         coral | grid | stripes | checker | text | mixed
+      ?test=1           test mode: bg defaults to "mixed", HUD on
+      ?hud=1            debug HUD (fps, slabs, engine.stats, drift)
+      ?debug=1          lime CSS outline on every glass host + engine.debug.outlines
+      ?lite=1           engine slab budget 16 (rest render as CSS glass)
+      ?budget=N         explicit engine slab budget
+      ?css=1            force CSS glass everywhere (no engine slabs)
+      ?blur=0.5         global frost/blur multiplier 0..1 (default 1 = light frost)
+      ?focus=motion     give one section's surfaces top slab-budget priority
+      ?bg=photo-grid|photo|video|url:<path>   media backgrounds (assets/media)
+      ?fit=cover|contain|stretch|repeat  ?attach=fixed|scroll|parallax  (media only)
+      ?drive=dom        tabs indicator: dom | engine | auto (default)
+    Needs WebGPU + secure context (http://localhost). Without WebGPU every
+    surface falls back to CSS glass over the same painted background.
+    -->
+    <style>
+      :root { --accent: #0a84ff; --safe-b: env(safe-area-inset-bottom, 0px); }
+      html { background: #04223f; scroll-behavior: auto; -webkit-text-size-adjust: 100%; }
+      body { margin: 0; color: #fff; font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+             -webkit-font-smoothing: antialiased; overflow-x: hidden; }
+      /* The painted background also lives in the DOM (behind everything) so
+         the page looks right before WebGPU is up or without it at all. */
+      #bgCanvas { position: absolute; left: 0; top: 0; width: 100%; height: auto; z-index: -1; pointer-events: none; }
+      /* Page content must be positioned above the engine canvas (z-index 0). */
+      #page { position: relative; z-index: 1; overflow-x: clip; }
+      #bgTabs, #bgTabs2 { flex-wrap: wrap; max-width: 100%; border-radius: 22px; }
+      @media (max-width: 639.98px) { .tabs-sm [role=tab] { padding: 0 .55rem; font-size: .74rem; } }
+      .ink { text-shadow: 0 1px 2px rgb(0 0 0 / .55), 0 0 14px rgb(0 0 0 / .35); }
+      .ink-soft { text-shadow: 0 1px 2px rgb(0 0 0 / .45); }
+      .glass-pad { padding: 1.5rem; }
+      .btn { display: inline-flex; align-items: center; justify-content: center; gap: .5rem; min-height: 44px; min-width: 44px;
+             padding: 0 1.25rem; border-radius: 999px; border: 0; color: #fff; font-weight: 600; font-size: .9rem;
+             cursor: pointer; background: transparent; white-space: nowrap; }
+      .btn-sm { min-height: 40px; padding: 0 1rem; font-size: .85rem; }
+      .btn-icon { padding: 0; width: 44px; }
+      .badge { display: inline-flex; align-items: center; gap: .3rem; height: 26px; padding: 0 .7rem; border-radius: 999px;
+               font-size: .72rem; font-weight: 700; letter-spacing: .02em; color: #fff; white-space: nowrap; }
+      .card { border-radius: 28px; }
+      .field { display: flex; align-items: center; gap: .6rem; min-height: 48px; padding: 0 1rem; border-radius: 999px; }
+      .field input { flex: 1; min-width: 0; background: transparent; border: 0; outline: none; color: #fff; font: inherit; font-size: .95rem; }
+      .field input::placeholder { color: rgb(255 255 255 / .75); }
+      /* Navbar */
+      #topnav { position: fixed; z-index: 50; top: calc(10px + env(safe-area-inset-top, 0px)); left: 12px; right: 12px;
+                margin: 0 auto; max-width: 1180px; height: 60px; border-radius: 999px; display: flex; align-items: center;
+                gap: .5rem; padding: 0 8px 0 18px; }
+      #navTabsSlot { flex: 1; display: flex; justify-content: center; min-width: 0; }
+      #mainTabs [role=tab] { padding: 0 .9rem; font-size: .86rem; font-weight: 600; display: inline-flex; align-items: center; gap: .35rem; min-height: 40px; }
+      #mainTabs .ti { display: none; width: 22px; height: 22px; }
+      #bottomBar { position: fixed; z-index: 50; left: 12px; right: 12px; bottom: calc(12px + var(--safe-b)); display: none; }
+      @media (max-width: 639.98px) {
+        #bottomBar { display: block; }
+        #bottomBar #mainTabs { display: flex; width: 100%; padding: 5px; }
+        #bottomBar #mainTabs [role=tab] { flex: 1; flex-direction: column; gap: 2px; min-height: 56px; padding: 0 2px; font-size: .68rem; border-radius: 26px; }
+        #bottomBar #mainTabs .ti { display: block; }
+        #page { padding-bottom: calc(96px + var(--safe-b)); }
+        #topnav { padding-left: 14px; }
+      }
+      .tabs-sm [role=tab] { padding: 0 .8rem; font-size: .8rem; font-weight: 600; min-height: 36px; }
+      @media (pointer: coarse) { .btn-sm, .lg-tabs.tabs-sm > [role=tab], .lg-tabs.gal-dots > [role=tab], #mainTabs [role=tab], #motionTabs [role=tab] { min-height: 44px; } .lg-tabs.gal-dots > [role=tab] { min-width: 44px; } }
+      .lab-tile { border-radius: 22px; min-height: 120px; padding: .9rem; display: flex; flex-direction: column; justify-content: space-between; }
+      .lab-tile code { font: 600 .7rem/1.35 ui-monospace, Consolas, monospace; white-space: pre-wrap; word-break: break-word; }
+      .pending { color: #ffd60a; }
+      .row { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-height: 48px; }
+      .sheet-inner { padding: 1.25rem 1.5rem 1.5rem; }
+      #hud { position: fixed; z-index: 2000; left: 10px; bottom: calc(10px + var(--safe-b)); max-width: min(340px, calc(100vw - 20px));
+             font: 11px/1.35 ui-monospace, Consolas, monospace; color: #e8fff4; background: rgb(0 0 0 / .72); border-radius: 10px;
+             padding: 8px 10px; pointer-events: none; white-space: pre-wrap; display: none; }
+      @media (max-width: 639.98px) { #hud { bottom: calc(100px + var(--safe-b)); } }
+      .menu-item { display: flex; width: 100%; align-items: center; gap: .6rem; min-height: 44px; padding: 0 .9rem; border-radius: 14px;
+                   background: transparent; border: 0; color: #fff; font: inherit; font-size: .9rem; text-align: left; cursor: pointer; }
+      .menu-item:hover, .menu-item:focus-visible { background: rgb(255 255 255 / .14); outline: none; }
+      section { scroll-margin-top: 90px; }
+      /* Gallery: media are real page content; glass sits on them via
+         data-glass-backdrop="dom" (engine overlay + DOM backdrop). */
+      .gal-frame { position: relative; border-radius: 28px; overflow: hidden; aspect-ratio: 16 / 9; background: #021; }
+      .gal-track { display: flex; height: 100%; overflow-x: auto; scroll-snap-type: x mandatory; scrollbar-width: none; overscroll-behavior-x: contain; }
+      .gal-track::-webkit-scrollbar { display: none; }
+      .gal-slide { flex: 0 0 100%; height: 100%; scroll-snap-align: center; }
+      .gal-slide > img, .gal-slide > video, .mtile > img, .mtile > video { width: 100%; height: 100%; object-fit: cover; display: block; }
+      .gal-ui { position: absolute; inset: 0; pointer-events: none; }
+      .gal-ui > * { pointer-events: auto; }
+      .gal-cap { position: absolute; left: 16px; bottom: 16px; max-width: min(70%, 420px); border-radius: 20px; padding: .7rem 1rem; }
+      .gal-nav { position: absolute; top: 50%; margin-top: -22px; }
+      #galDots.gal-dots { position: absolute; right: 16px; bottom: 16px; }
+      .gal-dots [role=tab] { min-width: 36px; padding: 0; display: inline-flex; align-items: center; justify-content: center; }
+      .gal-dots [role=tab] i { width: 8px; height: 8px; border-radius: 50%; background: #fff; opacity: .85; display: block; }
+      .gal-badge { position: absolute; left: 16px; top: 16px; }
+      .mtile { position: relative; border-radius: 24px; overflow: hidden; aspect-ratio: 4 / 3; background: #021; }
+      .mtile .mcap { position: absolute; left: 12px; right: 12px; bottom: 12px; border-radius: 16px; padding: .55rem .8rem; }
+      /* Background-aware glass (engine adaptive param): tone flips the text. */
+      .tone-frame { position: relative; border-radius: 28px; overflow: hidden; aspect-ratio: 16 / 7; min-height: 240px; }
+      .tone-frame > canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+      .adp { position: absolute; display: flex; flex-direction: column; justify-content: center; padding: .6rem 1rem; border-radius: 26px;
+             color: #fff; font-weight: 700; transition: color .18s ease, text-shadow .18s ease; text-shadow: 0 1px 2px rgb(0 0 0 / .45); }
+      .adp small { font-weight: 500; opacity: .85; font-size: .72rem; font-variant-numeric: tabular-nums; }
+      .adp[data-lg-tone=light] { color: #0d1218; text-shadow: 0 1px 0 rgb(255 255 255 / .35); }
+      .adp[data-lg-tone=dark] { color: #fff; text-shadow: 0 1px 2px rgb(0 0 0 / .45); }
+      .mtile .badge { position: absolute; left: 12px; top: 12px; }
+      .mtile .mplay { position: absolute; right: 12px; top: 12px; }
+      @media (max-width: 639.98px) { .gal-frame { aspect-ratio: 4 / 5; } .gal-cap { right: 16px; max-width: none; bottom: 68px; } }
+    </style>
+  </head>
+
+  <body>
+    <canvas id="bgCanvas" aria-hidden="true"></canvas>
+
+    <!-- ===================== Top navbar (overlay) ===================== -->
+    <nav id="topnav" data-glass="navbar" data-glass-backdrop="dom" aria-label="Main">
+      <a href="#reef" class="flex items-center gap-2 font-bold tracking-tight ink-soft shrink-0" aria-label="Reefline home">
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="10" stroke="white" stroke-width="2"/><path d="M5 14c3-4 6 2 9-2s4-2 5-1" stroke="#7ee7ff" stroke-width="2" stroke-linecap="round"/></svg>
+        <span class="hidden md:inline">Reefline</span>
+      </a>
+      <div id="navTabsSlot">
+        <div id="mainTabs" data-glass="tabs" role="tablist" aria-label="Sections" data-glass-priority="50">
+          <button role="tab" data-value="reef"><svg class="ti" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12c3-5 6 3 9-2s5-3 9 0M3 17c3-5 6 3 9-2s5-3 9 0"/></svg><span>Reef</span></button>
+          <button role="tab" data-value="species"><svg class="ti" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12c4-6 11-6 15 0-4 6-11 6-15 0zM18 12l3-3v6z"/></svg><span>Species</span></button>
+          <button role="tab" data-value="controls"><svg class="ti" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg><span>Controls</span></button>
+          <button role="tab" data-value="lab"><svg class="ti" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 3h6M10 3v6l-5 9a2 2 0 0 0 2 3h10a2 2 0 0 0 2-3l-5-9V3"/></svg><span>Lab</span></button>
+          <button role="tab" data-value="gear"><svg class="ti" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M5 19l2-2M17 7l2-2"/></svg><span>Gear</span></button>
+        </div>
+      </div>
+      <div class="ml-auto flex items-center gap-2 shrink-0">
+        <button id="bellBtn" class="btn btn-icon relative" data-glass="button" data-glass-target="#notifPop" aria-haspopup="menu" aria-expanded="false" aria-label="Notifications">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2"><path d="M6 8a6 6 0 1 1 12 0c0 7 3 8 3 8H3s3-1 3-8M10 20a2 2 0 0 0 4 0"/></svg>
+          <span id="bellBadge" class="badge absolute -top-1 -right-1" style="height:20px;padding:0 .45rem;font-size:.66rem" data-glass="badge" data-tint="#ff453a" data-live>3</span>
+        </button>
+        <button class="btn btn-sm" data-glass="button" data-variant="prominent" data-glass-target="#bookSheet">
+          <span class="hidden sm:inline">Book a dive</span><span class="sm:hidden">Book</span>
+        </button>
+      </div>
+    </nav>
+
+    <!-- Mobile: the same #mainTabs controller is moved here below 640 px. -->
+    <div id="bottomBar"></div>
+
+    <!-- Notifications popover -->
+    <div id="notifPop" data-glass="popover" role="menu" aria-label="Notifications" class="w-72 p-2 card" style="border-radius:22px">
+      <div class="px-3 pt-2 pb-1 text-xs font-semibold uppercase tracking-wider opacity-80 ink-soft">Notifications</div>
+      <button class="menu-item ink-soft" role="menuitem">🐢 Turtle sighted at North Wall</button>
+      <button class="menu-item ink-soft" role="menuitem">🌊 Current alert: 1.2 kn eastbound</button>
+      <button class="menu-item ink-soft" role="menuitem">📅 Night dive confirmed, 19:30</button>
+    </div>
+
+    <div id="page">
+      <!-- ============================ HERO ============================ -->
+      <section id="reef" class="min-h-[100svh] px-4 sm:px-6 pt-28 pb-16 flex items-center">
+        <div class="mx-auto w-full max-w-6xl grid gap-5 lg:grid-cols-[1.45fr_1fr] items-stretch">
+          <div id="heroCard" data-glass="card" data-material="regular" data-glass-priority="40" class="card glass-pad sm:p-9 flex flex-col gap-5">
+            <div class="flex flex-wrap gap-2">
+              <span class="badge" data-glass="badge" data-tint="#30d158" data-glass-priority="40">● Live</span>
+              <span class="badge" data-glass="badge" data-glass-priority="40">27 °C water</span>
+              <span class="badge" data-glass="badge" data-glass-priority="40">Visibility 30 m</span>
+            </div>
+            <h1 class="ink text-4xl sm:text-5xl lg:text-6xl font-extrabold tracking-tight leading-[1.05]">Dive into the reef,<br />through liquid glass.</h1>
+            <p class="ink-soft text-base sm:text-lg opacity-95 max-w-xl">A whole page of glass components over a seeded procedural coral reef. Scroll to watch the
+              sticky navbar refract the reef; every control on this page is a LiquidGlassUI component.</p>
+            <label class="field ink-soft" data-glass="field" data-glass-priority="40">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>
+              <input type="search" placeholder="Search species, dive sites…" aria-label="Search" />
+            </label>
+            <div class="flex flex-wrap gap-3">
+              <button id="planBtn" class="btn" data-glass="button" data-variant="prominent" data-glass-target="#bookSheet" data-glass-priority="40">Plan a dive</button>
+              <button id="tourBtn" class="btn" data-glass="button" data-glass-target="#infoSheet" data-glass-priority="40">Watch the tour</button>
+            </div>
+          </div>
+          <div id="condCard" data-glass="card" data-material="thick" class="card glass-pad flex flex-col gap-4">
+            <div class="flex items-center justify-between gap-3">
+              <h2 class="ink text-lg font-bold">Conditions</h2>
+              <div id="condTabs" data-glass="segmented" role="tablist" aria-label="Range" class="tabs-sm">
+                <button role="tab" data-value="today">Today</button>
+                <button role="tab" data-value="week">Week</button>
+                <button role="tab" data-value="month">Month</button>
+              </div>
+            </div>
+            <dl id="condStats" class="grid grid-cols-2 gap-3 ink-soft">
+              <div><dt class="text-xs opacity-80">Swell</dt><dd class="text-2xl font-bold" data-k="swell">0.6 m</dd></div>
+              <div><dt class="text-xs opacity-80">Current</dt><dd class="text-2xl font-bold" data-k="cur">1.2 kn</dd></div>
+              <div><dt class="text-xs opacity-80">Water</dt><dd class="text-2xl font-bold" data-k="temp">27 °C</dd></div>
+              <div><dt class="text-xs opacity-80">Divers</dt><dd class="text-2xl font-bold" data-k="divers">14</dd></div>
+            </dl>
+            <p class="ink-soft text-sm opacity-90 mt-auto">Tip: drag the segmented indicator to scrub between ranges.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- =========================== SPECIES ========================== -->
+      <section id="species" class="px-4 sm:px-6 py-20">
+        <div class="mx-auto max-w-6xl">
+          <div class="flex flex-wrap items-end justify-between gap-3 mb-6">
+            <div>
+              <h2 class="ink text-3xl sm:text-4xl font-extrabold">Species on the reef</h2>
+              <p class="ink-soft opacity-90 mt-1">Cards lift on hover; badges and buttons are nested glass.</p>
+            </div>
+            <div id="rotCard" data-glass="card" data-material="regular" class="card ink px-5 py-3 text-sm font-semibold" style="transform:rotate(-8deg);border-radius:18px">Rotated -8°</div>
+          </div>
+          <div id="speciesGrid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5"></div>
+        </div>
+      </section>
+
+      <!-- =========================== CONTROLS ========================= -->
+      <section id="controls" class="px-4 sm:px-6 py-20">
+        <div class="mx-auto max-w-6xl grid gap-5 lg:grid-cols-2">
+          <div id="ctrlCard" data-glass="card" data-material="regular" class="card glass-pad sm:p-8">
+            <h2 class="ink text-2xl font-extrabold mb-1">Dive computer</h2>
+            <p class="ink-soft opacity-90 text-sm mb-4">Toggles (drag the thumb), sliders (the thumb becomes a lens while dragging), a segmented control.</p>
+            <div class="row ink-soft"><span>Torch</span><button id="tgTorch" data-glass="toggle" aria-checked="true" aria-label="Torch"></button></div>
+            <div class="row ink-soft"><span>Current alerts</span><button id="tgAlerts" data-glass="toggle" aria-checked="false" aria-label="Current alerts" data-accent="#ff9f0a"></button></div>
+            <div class="row ink-soft"><span>Sonar</span><button id="tgSonar" data-glass="toggle" aria-checked="false" aria-label="Sonar" data-accent="#64d2ff"></button></div>
+            <div class="row ink-soft"><span>Auto-log <span class="text-xs opacity-75">(checkbox)</span></span><input id="tgLog" type="checkbox" data-glass="toggle" checked aria-label="Auto-log" /></div>
+            <div class="row ink-soft mt-2"><span>Units</span>
+              <div id="unitTabs" data-glass="segmented" role="tablist" aria-label="Units" class="tabs-sm">
+                <button role="tab" data-value="metric">Metric</button>
+                <button role="tab" data-value="imperial">Imperial</button>
+              </div>
+            </div>
+          </div>
+          <div id="sliderCard" data-glass="card" data-material="regular" class="card glass-pad sm:p-8 flex flex-col gap-3">
+            <h2 class="ink text-2xl font-extrabold">Depth &amp; light</h2>
+            <label class="ink-soft text-sm flex justify-between"><span>Max depth</span><output id="oDepth">18 m</output></label>
+            <input id="slDepth" type="range" min="0" max="40" value="18" data-glass="slider" aria-label="Max depth" />
+            <label class="ink-soft text-sm flex justify-between"><span>Torch power</span><output id="oLight">65 %</output></label>
+            <input id="slLight" type="range" min="0" max="100" value="65" data-glass="slider" data-accent="#ffd60a" aria-label="Torch power" />
+            <label class="ink-soft text-sm flex justify-between"><span>Fish density</span><output id="oFish">40</output></label>
+            <input id="slFish" type="range" min="0" max="100" value="40" data-glass="slider" data-accent="#30d158" aria-label="Fish density" />
+            <label class="field ink-soft mt-2" data-glass="field"><span class="text-sm opacity-90">Buddy</span><input placeholder="Name" aria-label="Buddy name" /></label>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============================= LAB ============================ -->
+      <section id="lab" class="px-4 sm:px-6 py-20">
+        <div class="mx-auto max-w-6xl">
+          <div class="flex flex-wrap items-end justify-between gap-4 mb-5">
+            <div>
+              <h2 class="ink text-3xl sm:text-4xl font-extrabold">Glass lab</h2>
+              <p class="ink-soft opacity-90 mt-1 max-w-xl text-sm sm:text-base">The same surface with different settings. Each tile shows its exact params; <span class="pending">yellow</span> keys are not supported by the running engine yet.</p>
+            </div>
+            <div class="flex flex-col items-start gap-2">
+              <span class="ink-soft text-xs uppercase tracking-wider opacity-80">Background</span>
+              <div id="bgTabs" data-glass="segmented" role="tablist" aria-label="Background pattern" class="tabs-sm"></div>
+            </div>
+          </div>
+          <div class="grid gap-5 lg:grid-cols-[1fr_2fr] mb-5">
+            <div id="specimen" data-glass="glass" data-material="regular" class="card glass-pad flex flex-col gap-3 min-h-[220px]">
+              <div class="flex items-center justify-between gap-2">
+                <h3 class="ink text-xl font-bold">Specimen</h3>
+                <button id="labOpen" class="btn btn-sm" data-glass="button" data-glass-target="#labSheet">Parameters…</button>
+              </div>
+              <code id="specimenParams" class="ink-soft text-xs opacity-95" style="font-family:ui-monospace,Consolas,monospace;white-space:pre-wrap"></code>
+            </div>
+            <div id="labGrid" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 content-start"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============================ GALLERY ========================= -->
+      <section id="gallery" class="px-4 sm:px-6 py-20">
+        <div class="mx-auto max-w-6xl">
+          <h2 class="ink text-3xl sm:text-4xl font-extrabold mb-1">Gallery</h2>
+          <p class="ink-soft opacity-90 mb-5 text-sm sm:text-base">Real images and video as page content. Swipe or use the glass buttons; the dot indicator slides.</p>
+          <div id="gal" class="gal-frame" data-glass-backdrop="dom">
+            <div class="gal-track" id="galTrack" tabindex="0" aria-label="Gallery" aria-roledescription="carousel">
+              <div class="gal-slide" data-cap="Calibration grid|Straight lines bend at the glass rim."><img src="assets/media/grid.jpg" alt="Calibration grid" /></div>
+              <div class="gal-slide" data-cap="Sample photo|Fine detail magnified and dispersed by the lens."><img src="assets/media/sample.png" alt="Sample photo" decoding="async" /></div>
+              <div class="gal-slide" data-cap="Earth from orbit|Live video refracted through glass."><video src="assets/media/sample_earth.mp4" muted loop playsinline autoplay preload="auto"></video></div>
+            </div>
+            <div class="gal-ui">
+              <span id="galBadge" class="badge gal-badge" data-glass="badge" data-tint="#0a84ff">1 / 3</span>
+              <button id="galPrev" class="btn btn-icon gal-nav" style="left:12px" data-glass="button" aria-label="Previous">‹</button>
+              <button id="galNext" class="btn btn-icon gal-nav" style="right:12px" data-glass="button" aria-label="Next">›</button>
+              <div id="galCap" class="gal-cap ink-soft" data-glass="glass" data-material="thin" aria-live="polite"><div class="font-bold" id="galCapT"></div><div class="text-sm opacity-90" id="galCapB"></div></div>
+              <div id="galDots" class="gal-dots" data-glass="segmented" role="tablist" aria-label="Slides">
+                <button role="tab" data-value="0" aria-label="Slide 1"><i></i></button>
+                <button role="tab" data-value="1" aria-label="Slide 2"><i></i></button>
+                <button role="tab" data-value="2" aria-label="Slide 3"><i></i></button>
+              </div>
+            </div>
+          </div>
+          <div id="mediaGrid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5 mt-6"></div>
+        </div>
+      </section>
+
+      <!-- ============================ MOTION ========================== -->
+      <section id="motion" class="px-4 sm:px-6 py-20">
+        <div class="mx-auto max-w-6xl">
+          <h2 class="ink text-3xl sm:text-4xl font-extrabold mb-1">Liquid motion</h2>
+          <p class="ink-soft opacity-90 mb-6 text-sm sm:text-base">Press, drag or tap: the thumb/indicator swells into a clear lens (ACTIVE), stretches with velocity and wobbles into place, then settles back to frosted REST. Switch the background to Grid, Text or Stripes (Glass lab picker) to see the lensing.</p>
+          <div class="grid gap-5 lg:grid-cols-3">
+            <div class="card glass-pad flex flex-col gap-4">
+              <span class="ink-soft text-xs uppercase tracking-wider">Segmented</span>
+              <div id="motionTabs" data-glass-priority="45" data-glass="segmented" role="tablist" aria-label="Motion demo" class="self-start">
+                <button role="tab" data-value="a" style="padding:0 1rem">Day</button>
+                <button role="tab" data-value="b" style="padding:0 1rem">Dusk</button>
+                <button role="tab" data-value="c" style="padding:0 1rem">Night</button>
+              </div>
+            </div>
+            <div class="card glass-pad flex flex-col gap-4">
+              <span class="ink-soft text-xs uppercase tracking-wider">Toggle</span>
+              <div class="row"><span>Toggle</span><button id="motionToggle" data-glass-priority="45" data-glass="toggle" aria-checked="false" aria-label="Motion toggle"></button></div>
+            </div>
+            <div class="card glass-pad flex flex-col gap-2">
+              <span class="ink-soft text-xs uppercase tracking-wider">Slider</span>
+              <input id="motionSlider" data-glass-priority="45" type="range" min="0" max="100" value="30" data-glass="slider" aria-label="Motion slider" />
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========================== ADAPTIVE ========================== -->
+      <section id="adaptive" class="px-4 sm:px-6 py-20">
+        <div class="mx-auto max-w-6xl">
+          <h2 class="ink text-3xl sm:text-4xl font-extrabold mb-1">Background-aware glass</h2>
+          <p class="ink-soft opacity-90 mb-5 text-sm sm:text-base max-w-2xl">With <code>adaptive: 1</code> the glass reads the backdrop under it (a tiny GPU pass, async readback) and shifts toward light or dark glass; the host gets <code>data-lg-tone</code> and <code>--lg-bg-lum</code> so text flips for contrast. Drag the slider or press Sweep. The top-right pill is the same glass with <code>adaptive: 0</code>.</p>
+          <div class="tone-frame" id="toneFrame" data-glass-backdrop="dom">
+            <canvas id="toneCanvas" width="960" height="420" aria-hidden="true"></canvas>
+            <div id="adpMove" class="adp" data-glass="glass" data-glass-params="adaptive:1;blur:0.5;refract:0.5;tintAmount:0.1" style="left:40%;top:30%;width:min(46%,260px);height:84px"><span>Adaptive glass</span><small id="adpLum">lum -</small></div>
+            <div id="adpL" class="adp" data-glass="glass" data-glass-params="adaptive:1;blur:0.5;tintAmount:0.1" style="left:3%;bottom:8%;width:min(26%,200px);height:64px"><span>On light</span></div>
+            <div id="adpD" class="adp" data-glass="glass" data-glass-params="adaptive:1;blur:0.5;tintAmount:0.1" style="right:3%;bottom:8%;width:min(26%,200px);height:64px"><span>On dark</span></div>
+            <div id="adpOff" class="adp" data-glass="glass" data-glass-params="adaptive:0;blur:0.5;tintAmount:0.1" style="right:3%;top:8%;width:min(26%,200px);height:56px"><span>adaptive 0</span></div>
+          </div>
+          <div class="flex items-center gap-3 mt-4">
+            <input id="adpPos" type="range" min="0" max="100" value="40" class="flex-1" aria-label="Move the adaptive glass" />
+            <button id="adpSweep" class="btn btn-sm" data-glass="button">Sweep</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============================= GEAR =========================== -->
+      <section id="gear" class="px-4 sm:px-6 py-20">
+        <div class="mx-auto max-w-6xl">
+          <h2 class="ink text-3xl sm:text-4xl font-extrabold mb-6">Gear plans</h2>
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5" id="gearGrid"></div>
+        </div>
+      </section>
+
+      <!-- ============================ FOOTER ========================== -->
+      <footer class="px-4 sm:px-6 pt-10 pb-24">
+        <div id="footCard" data-glass="card" data-material="thin" class="card glass-pad mx-auto max-w-6xl flex flex-wrap items-center justify-between gap-4">
+          <div class="ink-soft">
+            <div class="font-bold">Reefline · Liquid Glass components</div>
+            <div class="text-sm opacity-85">Seeded background: <span id="seedInfo"></span></div>
+          </div>
+          <div class="flex gap-2">
+            <button class="btn btn-sm" data-glass="button" id="topBtn">Back to top</button>
+            <button class="btn btn-sm" data-glass="button" data-variant="prominent" data-glass-target="#infoSheet">About</button>
+          </div>
+        </div>
+      </footer>
+    </div>
+
+    <!-- ============================ SHEETS ============================ -->
+    <div id="bookSheet" data-glass="sheet" data-detents="0.6,0.94" aria-labelledby="bookTitle">
+      <div class="sheet-inner flex flex-col gap-3">
+        <div class="flex items-center justify-between gap-3">
+          <h2 id="bookTitle" class="ink text-2xl font-extrabold">Book a dive</h2>
+          <button class="btn btn-icon" data-glass="button" data-glass-close aria-label="Close">✕</button>
+        </div>
+        <p class="ink-soft opacity-90 text-sm">Pick a slot. Drag the handle on mobile to resize the sheet; Esc or the scrim closes it.</p>
+        <div id="slotTabs" data-glass="segmented" role="tablist" aria-label="Slot" class="tabs-sm self-start">
+          <button role="tab" data-value="am">Morning</button>
+          <button role="tab" data-value="pm">Afternoon</button>
+          <button role="tab" data-value="night">Night</button>
+        </div>
+        <div class="row ink-soft"><span>Rental gear</span><button data-glass="toggle" aria-checked="true" aria-label="Rental gear"></button></div>
+        <div class="row ink-soft"><span>Underwater camera</span><button data-glass="toggle" aria-checked="false" aria-label="Camera" data-accent="#bf5af2"></button></div>
+        <label class="ink-soft text-sm flex justify-between"><span>Group size</span><output id="oGroup">4</output></label>
+        <input id="slGroup" type="range" min="1" max="12" value="4" data-glass="slider" aria-label="Group size" />
+        <div class="flex justify-end gap-2 pt-2">
+          <button class="btn" data-glass="button" data-glass-close>Cancel</button>
+          <button class="btn" data-glass="button" data-variant="prominent" data-glass-close>Confirm</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="infoSheet" data-glass="sheet" data-detents="0.5,0.9" aria-labelledby="infoTitle">
+      <div class="sheet-inner flex flex-col gap-3">
+        <div class="flex items-center justify-between gap-3">
+          <h2 id="infoTitle" class="ink text-2xl font-extrabold">About this page</h2>
+          <button class="btn btn-icon" data-glass="button" data-glass-close aria-label="Close">✕</button>
+        </div>
+        <p id="infoBody" class="ink-soft opacity-95 text-sm leading-relaxed">Every surface is a LiquidGlassUI component on the LiquidGlass WebGPU engine. Sheets are a centred modal at ≥ 640 px and a bottom sheet with detents below it.</p>
+        <div class="flex flex-wrap gap-2"><span class="badge" data-glass="badge" data-tint="#0a84ff">WebGPU</span><span class="badge" data-glass="badge">Seeded</span><span class="badge" data-glass="badge" data-tint="#30d158">Responsive</span></div>
+      </div>
+    </div>
+
+    <div id="labSheet" data-glass="sheet" data-modal="false" data-place="side" data-detents="0.45,0.9" data-open-detent="0.45" aria-labelledby="labTitle">
+      <div class="sheet-inner flex flex-col gap-2">
+        <div class="flex items-center justify-between gap-3">
+          <h2 id="labTitle" class="ink text-xl font-extrabold">Specimen parameters</h2>
+          <button class="btn btn-icon" data-glass="button" data-glass-close aria-label="Close">✕</button>
+        </div>
+        <span class="ink-soft text-xs uppercase tracking-wider opacity-80">Background</span>
+        <div id="bgTabs2" data-glass="segmented" role="tablist" aria-label="Background pattern" class="tabs-sm self-start" style="flex-wrap:wrap;border-radius:22px"></div>
+        <div id="paramList" class="flex flex-col gap-1 mt-2"></div>
+        <button id="paramReset" class="btn btn-sm self-start mt-2" data-glass="button">Reset</button>
+      </div>
+    </div>
+
+    <div id="hud" aria-hidden="true"></div>
+
+    <script src="./glass-engine.js"></script>
+    <script src="./glass-components.js"></script>
+    <script src="./assets/backgrounds.js"></script>
+    <script>
+      (function () {
+        "use strict";
+        const q = new URLSearchParams(location.search);
+        const SEED = +(q.get("seed") || 7) | 0 || 7;
+        const TEST = q.get("test") === "1";
+        let bgKind = q.get("bg") || (TEST ? "mixed" : "coral");
+        const HUD = q.get("hud") === "1" || TEST;
+        const DEBUG = q.get("debug") === "1";
+        const LITE = q.get("lite") === "1";
+        const BUDGET = q.get("budget") ? +q.get("budget") : LITE ? 16 : undefined;
+        if (DEBUG) document.documentElement.classList.add("lg-debug");
+
+        // ------------------------------------------------ content ----
+        const SPECIES = [
+          ["Clownfish", "Amphiprion ocellaris", "Lives among anemone tentacles, immune to their sting.", "Common", "#30d158"],
+          ["Blue tang", "Paracanthurus hepatus", "Grazes algae off the reef; schools in the shallows at dawn.", "Common", "#30d158"],
+          ["Hawksbill turtle", "Eretmochelys imbricata", "Feeds on sponges; its beak reaches into reef crevices.", "Endangered", "#ff453a"],
+          ["Staghorn coral", "Acropora cervicornis", "Fast-growing branching coral that builds reef structure.", "Endangered", "#ff453a"],
+          ["Manta ray", "Mobula birostris", "Visits cleaning stations on the outer reef wall.", "Vulnerable", "#ff9f0a"],
+          ["Mandarinfish", "Synchiropus splendidus", "Shy and brilliantly patterned; emerges at dusk.", "Rare", "#bf5af2"],
+        ];
+        const grid = document.getElementById("speciesGrid");
+        grid.innerHTML = SPECIES.map(([n, l, d, s, c], i) => `
+          <article id="sp${i}" data-glass="card" data-interactive class="card glass-pad flex flex-col gap-3 min-h-[230px]" aria-labelledby="spt${i}">
+            <div class="flex items-start justify-between gap-2">
+              <div><h3 id="spt${i}" class="ink text-xl font-bold">${n}</h3><div class="ink-soft text-xs italic opacity-90">${l}</div></div>
+              <span class="badge" data-glass="badge" data-tint="${c}">${s}</span>
+            </div>
+            <p class="ink-soft text-sm opacity-95 flex-1">${d}</p>
+            <div class="flex gap-2"><button class="btn btn-sm sp-more" data-glass="button" data-glass-target="#infoSheet" data-name="${n}">Details</button></div>
+          </article>`).join("");
+
+        const GEAR = [
+          ["Snorkel", "Free", "Mask, fins and a reef map. Surface only.", "Starter", null],
+          ["Diver", "$29", "Full kit, dive computer and a guided wall dive.", "Popular", "#0a84ff"],
+          ["Pro", "$59", "Night dives, camera housing and nitrox fills.", "Best value", "#bf5af2"],
+        ];
+        document.getElementById("gearGrid").innerHTML = GEAR.map(([n, p, d, b, t], i) => `
+          <div id="gear${i}" data-glass="card" data-material="${i === 1 ? "thick" : "regular"}" class="card glass-pad flex flex-col gap-3 min-h-[260px]">
+            <div class="flex items-center justify-between"><h3 class="ink text-xl font-bold">${n}</h3><span class="badge" data-glass="badge" ${t ? `data-tint="${t}"` : ""}>${b}</span></div>
+            <div class="ink text-4xl font-extrabold">${p}<span class="text-base font-semibold opacity-80"> / dive</span></div>
+            <p class="ink-soft text-sm opacity-95 flex-1">${d}</p>
+            <button class="btn" data-glass="button" ${i === 1 ? 'data-variant="prominent"' : ""} data-glass-target="#bookSheet">Choose ${n}</button>
+          </div>`).join("");
+
+        // Glass lab tiles: base + one varied setting each (exact params shown).
+        const LAB_BASE = "frost:4;blur:0.4;refract:1.4;curve:6;dispersion:0.8;border:0.3;tint:0.04";
+        const LAB = [
+          ["Clear glass", "frost:0;blur:0;tint:0.01;refract:2.4;curve:5;dispersion:2;border:0.4"], ["Blur 0", "frost:0;blur:0"], ["Blur low", "frost:6;blur:0.6"], ["Blur high", "frost:24;blur:3"],
+          ["Refraction weak", "refract:0.4;curve:10"], ["Refraction strong", "refract:2.6;curve:3.5"], ["Dispersion off", "dispersion:0"],
+          ["Dispersion on", "dispersion:2.5"], ["Border thin", "border:0.12"], ["Border thick", "border:0.9"],
+          ["Tint none", "tint:0"], ["Tint light", "tint:0.18"], ["Tint dark", "tintColor:#000000;tintAmount:0.35"],
+          ["Tint colored", "tintColor:#ff2d55;tintAmount:0.4"], ["Corner 6px", "radius:6", "border-radius:6px"],
+          ["Corner pill", "radius:999", "border-radius:999px"], ["Per-corner", "radii:32 32 6 6", "border-radius:32px 32px 6px 6px"],
+          ["Shadow off", "shadow.dark:0"], ["Shadow on", "shadow.dark:0.6;shadow.spread:1.2;shadow.thick:2"],
+        ];
+
+        // ------------------------------------------------ engine ----
+        const glass = new LiquidGlass({
+          backgroundScroll: true,          // legacy: fill width, pan with scroll
+          fit: "width", attachment: "scroll", // plan §2.3 (ignored by older engines)
+          maxSlabs: 256,
+        });
+        window.glass = glass;
+        if (DEBUG) {
+          try { glass.debug = Object.assign({}, glass.debug || {}, { outlines: true }); } catch (e) {}
+        }
+        const ui = LiquidGlassUI(glass, {
+          accent: "#0a84ff",
+          budget: BUDGET,
+          forceCss: q.get("css") === "1",
+          drive: q.get("drive") || "auto",
+          blurScale: q.get("blur") !== null ? +q.get("blur") : 1,
+        });
+        window.ui = ui;
+        const P = ui.caps.params;
+        const supported = (k) => {
+          if (!P.size) return ["corner", "refract", "curve", "blur", "dispersion", "border", "tint"].includes(k) || k.startsWith("shadow.");
+          if (k.startsWith("shadow.")) return P.has("shadow" + k[7].toUpperCase() + k.slice(8));
+          if (k === "radius") return ui.caps.radius || true; // CSS radius drives the legacy corner too
+          if (k === "radii") return ui.caps.radius;
+          return P.has(k);
+        };
+        const labGrid = document.getElementById("labGrid");
+        labGrid.innerHTML = LAB.map(([name, kv, style], i) => {
+          const keys = kv.split(";").map((p) => p.split(":")[0]);
+          const shown = kv.split(";").map((p) => {
+            const k = p.split(":")[0];
+            return supported(k) ? p : `<span class="pending">${p} (pending)</span>`;
+          }).join("\n");
+          const params = kv.startsWith("radius") ? LAB_BASE : `${LAB_BASE};${kv}`;
+          return `<div id="lab${i}" class="lab-tile ink-soft" data-glass="glass" data-glass-params="${params}" style="${style || ""}">
+              <div class="text-sm font-bold">${name}</div><code>${shown}</code></div>`;
+        }).join("");
+
+        // Background pickers (two synced segmented controls).
+        // Procedural kinds + media files (assets/media) + ?bg=url:<path>.
+        const MEDIA = { "photo-grid": "assets/media/grid.jpg", photo: "assets/media/sample.png", video: "assets/media/sample_earth.mp4" };
+        const KINDS = [...LGBackgrounds.KINDS, ...Object.keys(MEDIA)];
+        const LABEL = { "photo-grid": "Photo grid", photo: "Photo", video: "Video" };
+        const pickKinds = bgKind.startsWith("url:") ? [...KINDS, bgKind] : KINDS;
+        for (const id of ["bgTabs", "bgTabs2"]) {
+          document.getElementById(id).innerHTML = pickKinds.map((k) => `<button role="tab" data-value="${k}" ${k === bgKind ? 'aria-selected="true"' : ""}>${LABEL[k] || (k.startsWith("url:") ? "URL" : k[0].toUpperCase() + k.slice(1))}</button>`).join("");
+        }
+
+        // Parameter panel (bound to the specimen).
+        const PARAM_UI = [
+          ["refract", 0, 4, 0.01], ["curve", 0.5, 15, 0.1], ["blur", 0, 5, 0.05], ["frost", 0, 60, 1],
+          ["dispersion", 0, 3, 0.01], ["border", 0, 1, 0.01], ["tint", 0, 0.3, 0.005], ["tintAmount", 0, 1, 0.01],
+          ["saturation", 0, 3, 0.01], ["specular", 0, 1, 0.01], ["opacity", 0, 1, 0.01],
+          ["shadow.dark", 0, 1, 0.01], ["shadow.spread", 0, 3, 0.01], ["shadow.thick", 0.1, 5, 0.05], ["corner", 0, 1, 0.01],
+        ];
+        const SPEC_DEFAULT = Object.assign({}, LiquidGlassUI.materials.regular, { refract: 1.0, curve: 7, corner: 0.35, opacity: 1, tintColor: "#0a84ff", tintAmount: 0 });
+        const getK = (o, k) => (k.includes(".") ? (o[k.split(".")[0]] || {})[k.split(".")[1]] : o[k]);
+        document.getElementById("paramList").innerHTML = PARAM_UI.map(([k, mn, mx, st]) => {
+          const ok = supported(k);
+          const v = getK(SPEC_DEFAULT, k) ?? mn;
+          return `<div class="ink-soft">
+            <label class="text-xs flex justify-between"><span>${k}${ok ? "" : ' <span class="pending">pending</span>'}</span><output data-o="${k}">${v}</output></label>
+            <input type="range" data-glass="slider" data-k="${k}" min="${mn}" max="${mx}" step="${st}" value="${v}" ${ok ? "" : "disabled"} aria-label="${k}" />
+          </div>`;
+        }).join("");
+
+        // Move the tabs between the top navbar and the bottom bar (< 640 px).
+        const smMq = matchMedia("(max-width: 639.98px)");
+        const mainTabsEl = document.getElementById("mainTabs");
+        function placeTabs(mounted) {
+          const target = smMq.matches ? document.getElementById("bottomBar") : document.getElementById("navTabsSlot");
+          if (mainTabsEl.parentElement === target) return;
+          if (mounted) ui.move(mainTabsEl, target);
+          else target.appendChild(mainTabsEl);
+        }
+        placeTabs(false);
+        smMq.addEventListener("change", () => placeTabs(true));
+
+        // ?focus=motion|lab|...: give that section's surfaces top budget priority.
+        if (q.get("focus")) for (const el of document.querySelectorAll(`#${q.get("focus")} [data-glass]`)) el.setAttribute("data-glass-priority", "200");
+        // ------------------------------------------------ mount ----
+        ui.mount(document, { observe: true });
+
+        // ------------------------------------------------ wiring ----
+        // Gallery carousel (swipe-snap via CSS scroll-snap) + media grid.
+        (function gallery() {
+          const track = document.getElementById("galTrack");
+          const slides = [...track.children];
+          const dots = ui.get("#galDots");
+          let idx = 0;
+          const show = (i, scroll) => {
+            idx = (i + slides.length) % slides.length;
+            const [t, b] = slides[idx].dataset.cap.split("|");
+            document.getElementById("galCapT").textContent = t;
+            document.getElementById("galCapB").textContent = b;
+            ui.get("#galBadge").set(`${idx + 1} / ${slides.length}`);
+            if (dots.get() !== String(idx)) dots.select(String(idx), { fire: false });
+            if (scroll) track.scrollTo({ left: idx * track.clientWidth, behavior: "smooth" });
+          };
+          document.getElementById("galPrev").addEventListener("click", () => show(idx - 1, true));
+          document.getElementById("galNext").addEventListener("click", () => show(idx + 1, true));
+          dots.on("change", ({ value }) => show(+value, true));
+          const sync = () => { const i = Math.round(track.scrollLeft / Math.max(1, track.clientWidth)); if (i !== idx) show(i, false); };
+          track.addEventListener("scrollend", sync);
+          track.addEventListener("scroll", () => { clearTimeout(track._t); track._t = setTimeout(sync, 120); }, { passive: true });
+          track.addEventListener("keydown", (e) => { if (e.key === "ArrowRight") show(idx + 1, true); if (e.key === "ArrowLeft") show(idx - 1, true); });
+          show(0, false);
+          const M = [
+            ["assets/media/grid.jpg", "Grid", "Lens test pattern", "#30d158", 0],
+            ["assets/media/sample.png", "Photo", "4.7 MB PNG", "#ff9f0a", 0],
+            ["assets/media/sample_earth.mp4", "Video", "Earth, looping", "#ff453a", 1],
+            ["assets/media/sample.png", "Detail", "Cropped right", "#bf5af2", 0],
+            ["assets/media/grid.jpg", "Grid 2", "Offset crop", "#64d2ff", 0],
+            ["assets/media/sample_earth.mp4", "Video 2", "Tap play", "#0a84ff", 1],
+          ];
+          document.getElementById("mediaGrid").innerHTML = M.map(([src, t, b, c, v], i) => `
+            <figure class="mtile" data-glass-backdrop="dom" id="mt${i}">
+              ${v ? `<video src="${src}" muted loop playsinline ${i === 2 ? "autoplay" : ""} preload="metadata" style="object-position:${i * 20}% 50%"></video>` : `<img src="${src}" alt="${t}" loading="lazy" style="object-position:${i * 25}% 40%" />`}
+              <span class="badge" data-glass="badge" data-tint="${c}">${t}</span>
+              ${v ? `<button class="btn btn-icon mplay" data-glass="button" aria-label="Play or pause ${t}">▶</button>` : ""}
+              <figcaption class="mcap ink-soft" data-glass="glass" data-material="thin"><b>${t}</b> · <span class="text-sm opacity-90">${b}</span></figcaption>
+            </figure>`).join("");
+          for (const btn of document.querySelectorAll(".mplay")) {
+            const vid = btn.parentElement.querySelector("video");
+            const upd = () => (btn.textContent = vid.paused ? "▶" : "❚❚");
+            btn.addEventListener("click", () => { if (vid.paused) vid.play(); else vid.pause(); upd(); });
+            vid.addEventListener("play", upd); vid.addEventListener("pause", upd); upd();
+          }
+          // Engine content hook (G2, when it lands): register media as content.
+          if (glass.capabilities && glass.capabilities.content && typeof glass.addContent === "function") {
+            for (const el of document.querySelectorAll("#gallery img, #gallery video")) try { glass.addContent(el); } catch (e) {}
+          }
+        })();
+        // ---- background-aware demo: light/dark bands as engine content ----
+        (() => {
+          const cv = document.getElementById("toneCanvas");
+          const g = cv.getContext("2d"), W = cv.width, H = cv.height;
+          g.fillStyle = "#f2efe6"; g.fillRect(0, 0, 0.3 * W, H);
+          const gr = g.createLinearGradient(0.3 * W, 0, 0.5 * W, 0); gr.addColorStop(0, "#f2efe6"); gr.addColorStop(1, "#141b25");
+          g.fillStyle = gr; g.fillRect(0.3 * W, 0, 0.2 * W, H);
+          g.fillStyle = "#141b25"; g.fillRect(0.5 * W, 0, 0.5 * W, H);
+          g.fillStyle = "#e8eef5"; g.fillRect(0.72 * W, 0.12 * H, 0.14 * W, 0.2 * H); // light island in the dark
+          g.strokeStyle = "rgb(128 128 128 / .35)"; g.lineWidth = 2;
+          for (let x = 0; x < W; x += 40) { g.beginPath(); g.moveTo(x, 0); g.lineTo(x, H); g.stroke(); }
+          for (let y = 0; y < H; y += 40) { g.beginPath(); g.moveTo(0, y); g.lineTo(W, y); g.stroke(); }
+          if (glass.capabilities && glass.capabilities.content && typeof glass.addContent === "function") { try { glass.addContent(cv); } catch (e) {} }
+          const mv = document.getElementById("adpMove"), fr = document.getElementById("toneFrame");
+          const pos = document.getElementById("adpPos"), lum = document.getElementById("adpLum");
+          const place = (v) => { mv.style.left = v * (100 - (mv.offsetWidth / fr.clientWidth) * 100) + "%"; };
+          place(0.4); // % of the free span
+          pos.addEventListener("input", () => place(pos.value / 100));
+          let sweeping = 0;
+          document.getElementById("adpSweep").addEventListener("click", () => {
+            const t0 = performance.now();
+            const step = (t) => {
+              const k = Math.min((t - t0) / 6000, 1);
+              const v = 0.5 - 0.5 * Math.cos(k * Math.PI * 2);
+              pos.value = v * 100; place(v);
+              sweeping = k < 1 ? requestAnimationFrame(step) : 0;
+            };
+            cancelAnimationFrame(sweeping); sweeping = requestAnimationFrame(step);
+          });
+          if (glass.on) glass.on("tone", (e) => { if (e.host === mv) lum.textContent = "lum " + e.lum.toFixed(2) + " · " + e.tone; });
+        })();
+        const mainTabs = ui.get("#mainTabs");
+        let spyLock = 0;
+        mainTabs.on("change", ({ value }) => {
+          const sec = document.getElementById(value);
+          if (!sec) return;
+          spyLock = performance.now() + 1200;
+          const top = value === "reef" ? 0 : sec.getBoundingClientRect().top + scrollY - 84;
+          scrollTo({ top, behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+        });
+        addEventListener("scrollend", () => (spyLock = 0));
+        // Scroll-spy: the section crossing 40% of the viewport is selected.
+        const sections = ["reef", "species", "controls", "lab", "motion", "gear"].map((id) => document.getElementById(id));
+        let spyRaf = 0;
+        addEventListener("scroll", () => {
+          if (spyRaf) return;
+          spyRaf = requestAnimationFrame(() => {
+            spyRaf = 0;
+            if (performance.now() < spyLock) return;
+            const y = innerHeight * 0.4;
+            let cur = sections[0];
+            for (const s of sections) if (s.getBoundingClientRect().top <= y) cur = s;
+            if (scrollY + innerHeight >= document.documentElement.scrollHeight - 4) cur = sections[sections.length - 1];
+            if (mainTabs.get() !== cur.id) mainTabs.select(cur.id, { animate: true, fire: false });
+          });
+        }, { passive: true });
+
+        const COND = { today: ["0.6 m", "1.2 kn", "27 °C", "14"], week: ["0.9 m", "0.8 kn", "26.5 °C", "88"], month: ["1.1 m", "1.0 kn", "26 °C", "342"] };
+        ui.get("#condTabs").on("change", ({ value }) => {
+          const v = COND[value];
+          ["swell", "cur", "temp", "divers"].forEach((k, i) => (document.querySelector(`#condStats [data-k=${k}]`).textContent = v[i]));
+        });
+        const units = ui.get("#unitTabs");
+        const depthOut = () => {
+          const d = +document.getElementById("slDepth").value;
+          document.getElementById("oDepth").textContent = units.get() === "imperial" ? `${Math.round(d * 3.281)} ft` : `${d} m`;
+        };
+        units.on("change", depthOut);
+        ui.get("#slDepth").on("input", depthOut);
+        ui.get("#slLight").on("input", ({ value }) => (document.getElementById("oLight").textContent = `${value} %`));
+        ui.get("#slFish").on("input", ({ value }) => (document.getElementById("oFish").textContent = value));
+        ui.get("#slGroup").on("input", ({ value }) => (document.getElementById("oGroup").textContent = value));
+        ui.get("#tgAlerts").on("change", ({ checked }) => ui.get("#bellBadge").set(checked ? 4 : 3));
+        document.getElementById("topBtn").addEventListener("click", () => mainTabs.select("reef"));
+        for (const b of document.querySelectorAll(".sp-more")) {
+          b.addEventListener("click", () => {
+            document.getElementById("infoTitle").textContent = b.dataset.name;
+            document.getElementById("infoBody").textContent = `${b.dataset.name}: field notes, sighting map and photos. This sheet morphs out of the button you pressed.`;
+          });
+        }
+        document.getElementById("tourBtn").addEventListener("click", () => {
+          document.getElementById("infoTitle").textContent = "About this page";
+        });
+
+        // Specimen + parameter panel.
+        const specimen = ui.get("#specimen").surfaces[0];
+        let specParams = JSON.parse(JSON.stringify(SPEC_DEFAULT));
+        const specOut = document.getElementById("specimenParams");
+        function pushSpecimen() {
+          specimen.update(specParams);
+          const shown = Object.entries(specParams).map(([k, v]) => (typeof v === "object" ? Object.entries(v).map(([a, b]) => `${k}.${a}:${b}`).join(" ") : `${k}:${v}`));
+          specOut.textContent = shown.join("  ");
+        }
+        pushSpecimen();
+        for (const inp of document.querySelectorAll("#paramList input[data-k]")) {
+          ui.get(inp).on("input", ({ value }) => {
+            const k = inp.dataset.k;
+            if (k.includes(".")) {
+              const [a, b] = k.split(".");
+              specParams[a] = Object.assign({}, specParams[a], { [b]: value });
+            } else specParams[k] = value;
+            document.querySelector(`#paramList output[data-o="${k}"]`).textContent = value;
+            pushSpecimen();
+          });
+        }
+        document.getElementById("paramReset").addEventListener("click", () => {
+          specParams = JSON.parse(JSON.stringify(SPEC_DEFAULT));
+          for (const inp of document.querySelectorAll("#paramList input[data-k]")) {
+            const v = getK(SPEC_DEFAULT, inp.dataset.k);
+            if (v !== undefined) { ui.get(inp).set(v); document.querySelector(`#paramList output[data-o="${inp.dataset.k}"]`).textContent = v; }
+          }
+          pushSpecimen();
+        });
+
+        // ------------------------------------------------ background ----
+        const bgCanvas = document.getElementById("bgCanvas");
+        let bgInfo = null, lastW = 0, lastH = 0;
+        const coarse = matchMedia("(pointer: coarse)").matches;
+        function pageSize() {
+          const de = document.documentElement;
+          return { w: de.clientWidth, h: Math.max(de.scrollHeight, innerHeight) };
+        }
+        // ---- media backgrounds (image / video / url) ----
+        const FIT = q.get("fit") || "cover";           // cover | contain | stretch | repeat
+        const ATTACH = q.get("attach") || "fixed";     // scroll | fixed | parallax
+        let video = null, mediaKind = null;
+        const isMedia = (k) => k in MEDIA || k.startsWith("url:");
+        function mediaOpts() {
+          return { fit: FIT, attachment: ATTACH, repeat: FIT === "repeat" ? "repeat" : "clamp" };
+        }
+        function loadMedia(k) {
+          const src = k.startsWith("url:") ? k.slice(4) : MEDIA[k];
+          const t0 = performance.now();
+          if (video) { video.pause(); video.removeAttribute("src"); video.load(); video = null; }
+          bgCanvas.style.visibility = "hidden";
+          if (/\.(mp4|webm|mov)(\?|$)/i.test(src)) {
+            video = document.createElement("video");
+            Object.assign(video, { muted: true, loop: true, playsInline: true, autoplay: true, crossOrigin: "anonymous", src });
+            video.setAttribute("playsinline", "");
+            video.play().catch(() => {});
+            glass.setBackground(video, mediaOpts());
+            bgInfo = { kind: k, src, fit: FIT, attach: ATTACH, video: true };
+            if (window.__G6) window.__G6.video = video;
+          } else {
+            const img = new Image();
+            img.decoding = "async";
+            img.onload = () => {
+              bgInfo = { kind: k, src, fit: FIT, attach: ATTACH, width: img.naturalWidth, height: img.naturalHeight, loadMs: +(performance.now() - t0).toFixed(0) };
+              glass.setBackground(img, mediaOpts());
+              document.getElementById("seedInfo").textContent = `${k} · ${img.naturalWidth}×${img.naturalHeight} · ${bgInfo.loadMs} ms · fit ${FIT}`;
+            };
+            img.onerror = () => console.error("components: failed to load background", src);
+            img.src = src;
+            bgInfo = { kind: k, src, loading: true };
+          }
+          mediaKind = k;
+        }
+        function paintBg(force) {
+          if (isMedia(bgKind)) {
+            if (force || mediaKind !== bgKind) loadMedia(bgKind);
+            return true;
+          }
+          if (video) { video.pause(); video.removeAttribute("src"); video.load(); video = null; }
+          mediaKind = null;
+          bgCanvas.style.visibility = "";
+          const { w, h } = pageSize();
+          if (!force && w === lastW && Math.abs(h - lastH) / Math.max(1, lastH) < 0.02) return false;
+          lastW = w; lastH = h;
+          // Tall narrow pages (mobile): paint a 4:1 band and let the engine
+          // mirror-repeat it (G2), so texels/CSS px stay high.
+          const tall = h / w > 5;
+          bgInfo = LGBackgrounds.paint(bgCanvas, {
+            kind: bgKind, seed: SEED, cssW: w, cssH: tall ? Math.round(w * 4) : h,
+            maxTex: coarse ? 4096 : 4096, // the long side is the page height; 4096 already downsamples tall mobile pages
+            bandH: Math.max(720, innerHeight),
+          });
+          // Pass the canvas directly (no toDataURL). Same canvas object on
+          // repaint: engines that cache canvases need an explicit invalidate.
+          glass.setBackground(bgCanvas, { fit: "width", attachment: "scroll", repeat: tall ? "mirror" : "clamp" });
+          bgInfo.repeat = tall ? "mirror" : "clamp";
+          if (typeof glass.invalidateBackground === "function") glass.invalidateBackground();
+          document.getElementById("seedInfo").textContent = `${bgInfo.kind} · seed ${SEED} · ${bgInfo.width}×${bgInfo.height}px · ${bgInfo.ms} ms`;
+          return true;
+        }
+        function setBgKind(k) {
+          if (k === bgKind) return;
+          bgKind = k;
+          for (const id of ["#bgTabs", "#bgTabs2"]) { const c = ui.get(id); if (c.get() !== k) c.select(k, { fire: false }); }
+          const u = new URL(location.href);
+          u.searchParams.set("bg", k);
+          history.replaceState(null, "", u);
+          paintBg(true);
+        }
+        ui.get("#bgTabs").on("change", ({ value }) => setBgKind(value));
+        ui.get("#bgTabs2").on("change", ({ value }) => setBgKind(value));
+        let bgT = 0;
+        new ResizeObserver(() => {
+          clearTimeout(bgT);
+          bgT = setTimeout(() => paintBg(false), 250);
+        }).observe(document.body);
+
+        // ------------------------------------------------ ready ----
+        const fontsReady = document.fonts && document.fonts.ready ? document.fonts.ready : Promise.resolve();
+        const ready = (async () => {
+          await new Promise((r) => (document.readyState === "complete" ? r() : addEventListener("load", r, { once: true })));
+          await fontsReady;
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          paintBg(true);
+          if (navigator.gpu) {
+            if (glass.ready && typeof glass.ready.then === "function") await glass.ready.catch(() => {});
+            const t0 = performance.now();
+            while (performance.now() - t0 < 8000 && !(glass.ready === true || (glass.ready && glass.ready.then)) ) await new Promise((r) => setTimeout(r, 50));
+            while (performance.now() - t0 < 8000 && glass.bgReady === false) await new Promise((r) => setTimeout(r, 50));
+            if (glass.firstFrame && typeof glass.firstFrame.then === "function") await Promise.race([glass.firstFrame, new Promise((r) => setTimeout(r, 2000))]);
+          }
+          await new Promise((r) => setTimeout(r, 400));
+          return true;
+        })();
+        window.__G6 = { ready, ui, glass, get bg() { return bgInfo; }, setBgKind, paintBg, seed: SEED };
+
+        // ------------------------------------------------ HUD ----
+        if (HUD) {
+          const hud = document.getElementById("hud");
+          hud.style.display = "block";
+          let frames = 0, t0 = performance.now(), fps = 0;
+          const loop = (t) => {
+            frames++;
+            if (t - t0 >= 500) {
+              fps = (frames * 1000) / (t - t0);
+              frames = 0; t0 = t;
+              const s = ui.stats();
+              const st = glass.stats || null;
+              const al = ui.alignment().filter((a) => a.drift !== null && a.inView);
+              const maxDrift = al.length ? Math.max(...al.map((a) => a.drift)) : null;
+              const pick = st ? Object.fromEntries(["backend", "draws", "ticks", "instancesDrawn", "slabsVisible", "gpuMs", "lastCpuMs", "renderScale", "effectiveDpr", "tier", "gpuErrors", "layoutEpochs", "canvasReallocs"].filter((k) => st[k] !== undefined).map((k) => [k, typeof st[k] === "number" ? +st[k].toFixed(2) : st[k]])) : null;
+              hud.textContent =
+                `fps ${fps.toFixed(0)}  slabs ${s.engineSlabs ?? "?"} / budget ${s.budget}\n` +
+                `surfaces ${s.surfaces}: engine ${s.engine} css ${s.css} off ${s.off}\n` +
+                `drift max ${maxDrift === null ? "–" : maxDrift.toFixed(2)} px (${al.length} in view)\n` +
+                `bg ${bgInfo ? `${bgInfo.kind} ${bgInfo.width}×${bgInfo.height} ${bgInfo.ms}ms` : "…"} seed ${SEED}\n` +
+                `caps ${["setState", "animateTo", "track", "overlay", "nested", "frost", "tint", "radius"].filter((k) => ui.caps[k]).join(",") || "legacy"}\n` +
+                (pick ? `stats ${JSON.stringify(pick)}` : "stats n/a (legacy engine)");
+            }
+            requestAnimationFrame(loop);
+          };
+          requestAnimationFrame(loop);
+        }
+      })();
+    </script>
+  </body>
+</html>

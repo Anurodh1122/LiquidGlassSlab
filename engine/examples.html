@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Liquid Glass Engine — Examples</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+  </head>
+
+  <!--
+  HOW THIS WORKS  (WebGPU build)
+  ──────────────
+  Requires WebGPU + a SECURE CONTEXT (https:// or http://localhost). Over a plain
+  http:// LAN IP the browser hides navigator.gpu and nothing renders, so serve it
+  (e.g. `python -m http.server`) or tunnel an https URL for phones. If WebGPU is
+  unavailable the hosts stay normal interactive DOM (no glass) and the console
+  logs why.
+
+  1. Pull the engine as a plain <script>:
+       <script src="./glass-engine.js"></script>
+       window.LiquidGlass becomes available.
+
+  2. Create ONE engine per page:
+       const glass = new LiquidGlass({ background: imgOrCanvasOrVideoOrURL });
+     It paints a single shared WebGPU canvas (max 16 slabs by default). Device
+     init is async, but the API is sync — attach() right away; rendering begins
+     once the GPU device and a background are ready.
+
+  3. Attach any DOM element as a glass surface:
+       glass.attach(element, { shape, ...params, hover, active, focus });
+
+  CONTROLLING SHAPE & SIZE
+  ────────────────────────
+  - SIZE / layout / padding / font / color / cursor → Tailwind utility classes
+    on the host element. The shader reads the element's bounding rect every
+    frame, so whatever Tailwind says the host's box is, the slab matches.
+  - SHAPE / corner-roundness → `shape` option in attach():
+      'square', 'rectangle', 'circle', 'pill', 'bar', 'card', 'tab', 'custom'
+    These only set the shader's `corner` param (0..1 fraction of shortEdge).
+    Override directly with `corner: 0.3` if you want a custom radius.
+
+  ANIMATIONS
+  ──────────
+  - hover  : applied while cursor is over the host
+  - active : applied while mouse is held down
+  - focus  : applied while host has keyboard focus
+  Each state can include `scale` (CSS transform on the host) and/or any
+  shader param. The engine cascades: active > hover > focus > base, so a
+  focused element's scale survives a hover that doesn't redefine scale.
+  Transitions use a bouncy spring by default — override via `transition`.
+-->
+
+  <body
+    class="bg-black min-h-screen font-sans antialiased text-white select-none"
+  >
+    <!-- Background swap (top-right) -->
+    <label
+      class="fixed top-4 right-4 z-[1000] cursor-pointer px-3 py-2 rounded-lg text-xs font-medium bg-white/20 hover:bg-white/30 backdrop-blur-md transition"
+    >
+      Change background<input
+        type="file"
+        id="bg"
+        accept="image/*"
+        class="hidden"
+      />
+    </label>
+
+    <main
+      class="relative min-h-screen px-8 py-14 flex flex-col items-center gap-14"
+    >
+      <!-- ============ Buttons (5 slabs) ============ -->
+      <section class="w-full max-w-5xl">
+        <h2
+          class="text-lg font-medium mb-4 opacity-90 [text-shadow:0_2px_6px_rgba(0,0,0,.5)]"
+        >
+          Buttons
+          <span class="opacity-60 text-sm font-normal"
+            >— hover to scale up, click to press in</span
+          >
+        </h2>
+        <div class="flex flex-wrap items-center gap-3">
+          <!-- Size via Tailwind; shape via data-shape (read in JS below). -->
+          <button
+            class="js-btn px-6 py-3 text-sm font-medium cursor-pointer"
+            data-shape="pill"
+          >
+            Rounded pill
+          </button>
+
+          <button
+            class="js-btn px-6 py-3 text-sm font-medium cursor-pointer"
+            data-shape="square"
+          >
+            Square
+          </button>
+
+          <button
+            class="js-btn w-16 h-16 text-xl inline-flex items-center justify-center cursor-pointer"
+            data-shape="circle"
+            aria-label="play"
+          >
+            >
+          </button>
+
+          <button
+            class="js-btn px-7 py-3 text-sm font-medium cursor-pointer"
+            data-shape="pill"
+          >
+            Continue →
+          </button>
+
+          <button
+            class="js-btn px-6 py-3 min-w-[320px] text-sm font-medium cursor-pointer"
+            data-shape="bar"
+          >
+            Status bar
+          </button>
+        </div>
+      </section>
+
+      <!-- ============ Tabs (4 slabs) ============ -->
+      <section class="w-full max-w-4xl">
+        <h2
+          class="text-lg font-medium mb-4 opacity-90 [text-shadow:0_2px_6px_rgba(0,0,0,.5)]"
+        >
+          Nav tabs
+          <span class="opacity-60 text-sm font-normal"
+            >— Tab to focus, then ← / → to switch</span
+          >
+        </h2>
+        <div class="inline-flex gap-2 p-1.5">
+          <button class="js-tab px-4 py-3 text-sm font-medium cursor-pointer">
+            Home
+          </button>
+          <button class="js-tab px-4 py-3 text-sm font-medium cursor-pointer">
+            Explore
+          </button>
+          <button class="js-tab px-4 py-3 text-sm font-medium cursor-pointer">
+            Library
+          </button>
+          <button class="js-tab px-4 py-2 text-sm font-medium cursor-pointer">
+            Profile
+          </button>
+        </div>
+      </section>
+
+      <!-- ============ Cards (3 slabs) ============ -->
+      <section class="w-full max-w-4xl">
+        <h2
+          class="text-lg font-medium mb-4 opacity-90 [text-shadow:0_2px_6px_rgba(0,0,0,.5)]"
+        >
+          Cards
+          <span class="opacity-60 text-sm font-normal"
+            >— hover lifts them with a softer shadow</span
+          >
+        </h2>
+        <div class="flex flex-wrap gap-4">
+          <div
+            class="js-card p-7 min-w-[240px] max-w-[280px] min-h-[150px] flex flex-col gap-2 cursor-pointer [text-shadow:0_1px_2px_rgba(0,0,0,.4)]"
+            tabindex="0"
+          >
+            <strong>Edge-normal refraction</strong>
+            <span class="opacity-80 text-sm"
+              >Same look on any shape or size — circles, bars, cards.</span
+            >
+          </div>
+          <div
+            class="js-card p-7 min-w-[240px] max-w-[280px] min-h-[150px] flex flex-col gap-2 cursor-pointer [text-shadow:0_1px_2px_rgba(0,0,0,.4)]"
+            tabindex="0"
+          >
+            <strong>Chromatic dispersion</strong>
+            <span class="opacity-80 text-sm"
+              >Per-channel split for a soft rainbow rim on glass edges.</span
+            >
+          </div>
+          <div
+            class="js-card p-7 min-w-[240px] max-w-[280px] min-h-[150px] flex flex-col gap-2 cursor-pointer [text-shadow:0_1px_2px_rgba(0,0,0,.4)]"
+            tabindex="0"
+          >
+            <strong>Real AA</strong>
+            <span class="opacity-80 text-sm"
+              >SDF + size-derived AA — crisp edges, no extensions needed.</span
+            >
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ Slides (3 slabs) ============ -->
+      <section class="w-full max-w-4xl">
+        <h2
+          class="text-lg font-medium mb-4 opacity-90 [text-shadow:0_2px_6px_rgba(0,0,0,.5)]"
+        >
+          Slides
+          <span class="opacity-60 text-sm font-normal"
+            >— focus one, ← / → to cycle, focused slide grows</span
+          >
+        </h2>
+        <div class="flex flex-wrap gap-4 p-2">
+          <div
+            class="js-slide p-7 min-w-[240px] min-h-[150px] flex flex-col gap-2 cursor-pointer [text-shadow:0_1px_2px_rgba(0,0,0,.4)]"
+            tabindex="0"
+          >
+            <strong>Slide 1</strong
+            ><span class="opacity-80 text-sm"
+              >Bouncy focus pop with brighter border.</span
+            >
+          </div>
+          <div
+            class="js-slide p-7 min-w-[240px] min-h-[150px] flex flex-col gap-2 cursor-pointer [text-shadow:0_1px_2px_rgba(0,0,0,.4)]"
+            tabindex="0"
+          >
+            <strong>Slide 2</strong
+            ><span class="opacity-80 text-sm"
+              >Hover for the same border lift.</span
+            >
+          </div>
+          <div
+            class="js-slide p-7 min-w-[240px] min-h-[150px] flex flex-col gap-2 cursor-pointer [text-shadow:0_1px_2px_rgba(0,0,0,.4)]"
+            tabindex="0"
+          >
+            <strong>Slide 3</strong
+            ><span class="opacity-80 text-sm">Press-down feel on active.</span>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- ============ Engine wiring (params passed inline) ============ -->
+    <!-- Classic <script src>. Needs WebGPU + a secure context (see header). -->
+    <script src="./glass-engine.js"></script>
+    <script>
+      // Offline-safe procedural backdrop. TALL (portrait) so `backgroundScroll`
+      // has something to scroll through. Swap with the picker top-right.
+      function makeBackdrop() {
+        const W = 1500,
+          H = 3800; // tall → fills width, you scroll down it
+        const c = document.createElement("canvas");
+        c.width = W;
+        c.height = H;
+        const ctx = c.getContext("2d");
+        const g = ctx.createLinearGradient(0, 0, 0, H); // vertical
+        g.addColorStop(0, "#0b1e4f");
+        g.addColorStop(0.35, "#6e1f9c");
+        g.addColorStop(0.7, "#d83a64");
+        g.addColorStop(1, "#f5a85f");
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, W, H);
+        for (let i = 0; i < 40; i++) {
+          const x = Math.random() * W,
+            y = Math.random() * H;
+          const r = 220 + Math.random() * 420;
+          const rg = ctx.createRadialGradient(x, y, 0, x, y, r);
+          rg.addColorStop(0, `rgba(255,255,255,${0.04 + Math.random() * 0.14})`);
+          rg.addColorStop(1, "rgba(255,255,255,0)");
+          ctx.fillStyle = rg;
+          ctx.fillRect(0, 0, W, H);
+        }
+        return c.toDataURL();
+      }
+
+      // backgroundScroll: image fills the width at its real aspect and pans with
+      // page scroll (not squeezed into one screen). Make your page as tall as you
+      // like — the glass refracts whatever part is behind it as you scroll.
+      const glass = new LiquidGlass({
+        background: makeBackdrop(),
+        backgroundScroll: true,
+      });
+
+      // ---- BUTTONS ----
+      // Shape via data-shape; size + padding come from Tailwind. Hover scales
+      // up + brightens border; active scales down for a press feel.
+      document.querySelectorAll(".js-btn").forEach((b) =>
+        glass.attach(b, {
+          shape: b.dataset.shape || "pill",
+          refract: 3.06,
+          curve: 5.5,
+          blur: 1.8,
+          dispersion: 0.5,
+          border: 0.3,
+          tint: 0.05,
+          hover: { scale: 1.05, border: 0.45 },
+          active: { scale: 0.96, border: 0.3 },
+        }),
+      );
+
+      // ---- TABS ----
+      // Hover brightens border; focus adds scale + brighter border. Arrow
+      // keys cycle focus across the group.
+      const tabs = [...document.querySelectorAll(".js-tab")];
+      tabs.forEach((t) =>
+        glass.attach(t, {
+          shape: "tab",
+          hover: { border: 0.45 },
+          focus: { scale: 1.05, border: 0.55 },
+        }),
+      );
+      glass.group(tabs, { axis: "horizontal", loop: true });
+
+      // ---- CARDS ----
+      // Hover scales up slightly with a deeper shadow so it visibly "lifts".
+      document.querySelectorAll(".js-card").forEach((c) =>
+        glass.attach(c, {
+          shape: "card",
+          hover: {
+            scale: 1.02,
+            border: 0.4,
+            shadow: { dark: 0.15, spread: 0.5, thick: 4.5 },
+          },
+        }),
+      );
+
+      // ---- SLIDES ----
+      // Focus → strong pop (scale, brighter border, broader shadow).
+      // Hover → border only.
+      const slides = [...document.querySelectorAll(".js-slide")];
+      slides.forEach((s) =>
+        glass.attach(s, {
+          shape: "card",
+          hover: { border: 0.4 },
+          focus: {
+            scale: 1.06,
+            border: 0.55,
+            shadow: { dark: 0.3, spread: 1.4, thick: 2.0 },
+          },
+        }),
+      );
+      glass.group(slides, { axis: "horizontal", loop: true });
+
+      // ---- BACKGROUND SWAP ----
+      let bgUrl = null;
+      document.getElementById("bg").addEventListener("change", (e) => {
+        const f = e.target.files[0];
+        if (!f) return;
+        if (bgUrl) URL.revokeObjectURL(bgUrl);
+        bgUrl = URL.createObjectURL(f);
+        glass.setBackground(bgUrl);
+      });
+    </script>
+  </body>
+</html>

@@ -1,7 +1,10 @@
-# Apple IOS26 Like Liquid Glass Slab Shader
+# Liquid Glass Slab
 
 A **WebGL-based interactive frosted glass / liquid slab shader** inspired by Apple’s translucent UI effects.  
 Users can upload an image, drag a smooth refractive “glass slab” around, and fine-tune its shape, curvature, and blur for a realistic liquid-glass appearance.
+
+## Engine
+`engine/` is a WebGPU library that puts this glass on real page elements. See [usage](./engine/usage.md).
 
 ## Features
 - Interactive slab with rounded corners
@@ -39,3 +42,7 @@ The shader includes three pre-built presets you can try instantly:
 
 Photo credit: [Stunning High-Resolution Nature and Landscape Backgrounds by Vecteezy](https://www.vecteezy.com/photo/49547663-stunning-high-resolution-nature-and-landscape-backgrounds-breathtaking-scenery-in-hd)
 
+## License
+[MIT](./LICENSE), for the code. The photo is not covered.
+
+An independent project, not affiliated with or endorsed by Apple.
