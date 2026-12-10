@@ -379,6 +379,10 @@ Added options, all off by default:
 - **No motion after destroying and recreating the engine:** the module-level spring loop stayed hooked to the first engine. It now re-hooks to each new engine and keeps a `requestAnimationFrame` backstop.
 - **Drag could not pass the bar ends from some tabs:** the drag clamped the origin tab's box, which is wider than the bubble for wide tabs. It now clamps the pill's centre by the bubble width.
 - **Looks like plain frosted glass:** blur hides the bend. On a 44 px bar, `frost` about 1.2 to 2 with `refract` .45 shows it; `refract` .9 tore the text.
+- **Labels vanished while the pill moved (iOS Safari):** WebKit loads each new mask image asynchronously and hides the element until it is ready. WebKit now gets a `clip-path` instead of the mask image.
+- **Glass drifted from the header during iOS overscroll:** Safari shifts the rects of all fixed boxes, including the overlay canvas. The engine now reads the canvas position every frame.
+- **Tab pill and toggle thumb still drifted:** re-targeting a driven slab reused its old layout box, so the next measure added the movement twice. The box is now re-read on every re-target.
+- **Labels turned pixelated after several swipes:** adaptive resolution stepped down and rarely stepped back up. For a small piece of glass with text, pass `adaptiveResolution: false`.
 - **Jagged bent text:** `feDisplacementMap` samples nearest-neighbour. The DOM lens map is drawn at device resolution and the filter ends with a 0.6 px blur.
 
 ## Method notes
@@ -389,6 +393,5 @@ Added options, all off by default:
 
 ## Still open
 
-- Pixelation was reported by eye on one machine and not reproduced in headless Chrome.
 - The click overshoot stretch is sometimes missing after the engine is recreated.
-- Not yet tried on phones, Safari or Firefox.
+- Checked by hand on iOS Safari; not yet tried in Firefox.

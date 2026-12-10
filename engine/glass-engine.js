@@ -1818,15 +1818,24 @@ class Slab {
     let base = prev?.base || null;
     let tx0 = 0, ty0 = 0;
     const sync = opts.sync !== false;
-    if (sync && !base) {
+    if (sync) {
+      // Always re-read the layout box: the new target is in today's
+      // coordinates. Keeping the previous base while the box had moved (iOS
+      // overscroll) made the next measure add that movement a second time.
       const r = this.host.getBoundingClientRect();
       const wsx = this._wsx || 1, wsy = this._wsy || 1;
       const bw = r.width / wsx, bh = r.height / wsy;
-      base = toSpace({
+      const fresh = toSpace({
         x: r.left + r.width / 2 - (this._wtx || 0) - bw / 2,
         y: r.top + r.height / 2 - (this._wty || 0) - bh / 2,
         w: bw, h: bh,
       }, "viewport");
+      // the spring's current position moves with the box
+      if (base && prev.space === space && !prev.rectOf) {
+        cur.x += fresh.x - base.x;
+        cur.y += fresh.y - base.y;
+      }
+      base = fresh;
     }
     if (prev) { tx0 = prev.tx0; ty0 = prev.ty0; }
     const sp = opts.spring || opts;
@@ -2517,6 +2526,21 @@ const SlabTrackingImpl = {
     let changed = ms.x !== sx || ms.y !== sy;
     ms.x = sx;
     ms.y = sy;
+    // Where the fixed overlay canvas really is, read every frame with the hosts.
+    // iOS rubber-band overscroll shifts the rects of ALL fixed boxes, canvas
+    // included; assuming it stayed at 0,0 moved the glass twice as far as the
+    // header it sits behind.
+    if (this._bandMode) {
+      for (const L of this._layers) {
+        if (L.space !== "viewport") continue;
+        const r = L.canvas.getBoundingClientRect();
+        const v = L._vp;
+        if (!v || v.x !== r.left || v.y !== r.top) {
+          L._vp = { x: r.left, y: r.top };
+          changed = true;
+        }
+      }
+    }
     const ep = this._ep;
     if (ep.style) {
       ep.style = false;
@@ -5113,6 +5137,8 @@ const LayersImpl = {
       dom.clear();
       if (L.name === "overlay") this._syncOverlay(L, sx, sy);
       const fixed = L.space === "viewport";
+      // fixed underlays shift with the overlay canvas during iOS overscroll
+      const vp = (fixed && L._vp) || { x: 0, y: 0 };
       const z = fixed ? this._ovZ ?? (this._zIndex | 0) + 1 : this._zIndex | 0;
       for (const s of L._list) {
         // F3: engine option fixedBackdrop:"dom" → position:fixed hosts without
@@ -5144,7 +5170,7 @@ const LayersImpl = {
         const g = s.geom, sc = s.scale ?? 1;
         const w = g.w * sc, h = g.h * sc;
         let x = g.x + g.w * 0.5 - w * 0.5, y = g.y + g.h * 0.5 - h * 0.5;
-        if (fixed) (x -= sx), (y -= sy);
+        if (fixed) (x -= sx + vp.x), (y -= sy + vp.y);
         else (x -= this._bandOff.x), (y -= this._bandOff.y);
         const p = s.current;
         const fr = p.frost >= 0 ? p.frost : (p.blur || 0) * FROST_PER_BLUR;
@@ -5161,7 +5187,7 @@ const LayersImpl = {
           if (c.parentSlab !== s || !(c._contentLens && c._contentLens.seeThrough > 0) || !c.geom || !((c.opacity ?? 1) > 0)) continue;
           const cg = c.geom, cs = c.scale ?? 1, cw = cg.w * cs, ch = cg.h * cs;
           let cx = cg.x + cg.w * 0.5 - cw * 0.5, cy = cg.y + cg.h * 0.5 - ch * 0.5;
-          if (fixed) (cx -= sx), (cy -= sy);
+          if (fixed) (cx -= sx + vp.x), (cy -= sy + vp.y);
           else (cx -= this._bandOff.x), (cy -= this._bandOff.y);
           const rr = Math.min(cw, ch) / 2, r2 = (n) => Math.round(n * 100) / 100;
           const hx = cx - x, hy = cy - y;

@@ -622,12 +622,14 @@
     }
     const repaint = () => { if (!queued) queued = requestAnimationFrame(paint); };
 
+    const WEBKIT = /AppleWebKit/.test(navigator.userAgent) && !/Chrome\/|Chromium\//.test(navigator.userAgent);
+
     // DOM labels inside the pill's span: opacity 1 - contentMix (the engine's
     // own, eased value), so DOM + glass copy always sum to one label.
     function unmask() {
       if (!masked) return;
       masked = false;
-      el.style.maskImage = el.style.webkitMaskImage = "";
+      el.style.maskImage = el.style.webkitMaskImage = el.style.clipPath = el.style.webkitClipPath = "";
     }
     const rgbOf = (c) => (c.match(/[\d.]+/g) || [0, 0, 0, 1]).map(Number);
     function shiftColors(busy) {
@@ -716,6 +718,19 @@
       const gy = gr ? gr.y - a.top : b.top - a.top, gh = gr ? gr.h : b.height;
       const MW = a.width + 16, MH = a.height + 16, sx = L + 8, sy = gy + 8, sw = Math.max(0, R - L), rr = Math.min(sw, gh) / 2;
       const r2 = (n) => Math.round(n * 100) / 100;
+      // WebKit (every iOS browser) decodes each new mask image asynchronously,
+      // and a mask that is not ready hides the whole bar: while the pill moved,
+      // all labels vanished. clip-path is applied at once, so cut the pill
+      // shape out with that instead (no partial opacity: cut once mostly lensed).
+      if (WEBKIT) {
+        const x = sx - 8, y = sy - 8, W = a.width, H = a.height;
+        const cut = `M${r2(x + rr)} ${r2(y)}H${r2(x + sw - rr)}A${r2(rr)} ${r2(rr)} 0 0 1 ${r2(x + sw - rr)} ${r2(y + gh)}H${r2(x + rr)}A${r2(rr)} ${r2(rr)} 0 0 1 ${r2(x + rr)} ${r2(y)}Z`;
+        const clip = v < 0.5 ? `path(evenodd, "M-8 -8H${r2(W + 8)}V${r2(H + 8)}H-8Z${cut}")` : "";
+        el.style.clipPath = el.style.webkitClipPath = clip;
+        masked = true;
+        raf = requestAnimationFrame(track);
+        return;
+      }
       const stad = `M${r2(sx + rr)} ${r2(sy)}H${r2(sx + sw - rr)}A${r2(rr)} ${r2(rr)} 0 0 1 ${r2(sx + sw - rr)} ${r2(sy + gh)}H${r2(sx + rr)}A${r2(rr)} ${r2(rr)} 0 0 1 ${r2(sx + rr)} ${r2(sy)}Z`;
       const svg = `<svg xmlns='http://www.w3.org/2000/svg' width='${r2(MW)}' height='${r2(MH)}'><path fill-rule='evenodd' d='M0 0H${r2(MW)}V${r2(MH)}H0Z${stad}'/><path fill-opacity='${v}' d='${stad}'/></svg>`;
       const g = `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
