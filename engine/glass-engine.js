@@ -348,6 +348,7 @@ const PARAM_SPEC = {
   shadowThick: { def: 4.5, min: 0.1, max: 10, step: 0.1, group: "shadow", desc: "shadow falloff exponent" },
   opacity: { def: 1, min: 0, max: 1, step: 0.01, group: "misc", desc: "whole-slab opacity" },
   adaptive: { def: 0, min: 0, max: 1, step: 0.01, group: "misc", desc: "background-aware adaptation (BGAWARE)" },
+  contentMix: { def: 0, min: 0, max: 1, step: 0.01, group: "misc", desc: "weight of the slab content canvas (own or parent's, setSlabContent) refracted by this glass; 0 = off, zero cost" },
 };
 const PARAM_KEYS = Object.keys(PARAM_SPEC);
 const PARAM_DEFAULTS = Object.fromEntries(PARAM_KEYS.map((k) => [k, PARAM_SPEC[k].def]));
@@ -502,6 +503,14 @@ struct Globals {
 @group(0) @binding(2) var bgTex : texture_2d<f32>;
 ${WGSL_INST}
 @group(0) @binding(3) var<storage, read> inst : array<Inst>;
+// Slab content (setSlabContent): one atlas of 2D canvases painted by the page
+// (e.g. a tab bar's labels + rim) and 2 vec4 per instance:
+//   [2i]   mix (contentMix), anchor instance index (-1 none), pad CSS px, 0
+//   [2i+1] atlas UV rect u0, v0, u1, v1
+// The canvas covers the anchor's rect grown by pad; the glass samples it at
+// the same refracted, dispersed positions as the backdrop.
+@group(0) @binding(4) var cntTex : texture_2d<f32>;
+@group(0) @binding(5) var<storage, read> cnt : array<vec4<f32>>;
 
 override TIER : u32 = 2u;        // 0 mobile, 1 balanced, 2 high
 const AA_PX      : f32 = 1.5;    // coverage AA half-width, CSS px (legacy)
@@ -779,8 +788,64 @@ fn colorOps(I : Inst, cIn : vec3<f32>, g : Geo) -> vec3<f32> {
   return c;
 }
 
-// Glass interior colour of slab I (index ii) at p.
-fn glassColor(I : Inst, ii : u32, p : vec2<f32>, g : Geo) -> vec3<f32> {
+// Premultiplied slab-content texel at layer position q (0 outside the canvas).
+fn cntTap(C0 : vec4<f32>, C1 : vec4<f32>, q : vec2<f32>) -> vec4<f32> {
+  let A = inst[u32(C0.y)];
+  let half = max(A.rect.zw * 0.5 + vec2<f32>(C0.z), vec2<f32>(0.5));
+  let uv = (q - A.rect.xy + half) / (2.0 * half);
+  if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) { return vec4<f32>(0.0); }
+  return textureSampleLevel(cntTex, samp, mix(C1.xy, C1.zw, uv), 0.0);
+}
+
+fn cntAA(C0 : vec4<f32>, C1 : vec4<f32>, q : vec2<f32>, st : vec2<f32>, aa : bool) -> vec4<f32> {
+  if (!aa) { return cntTap(C0, C1, q); }
+  return (cntTap(C0, C1, q - st) + cntTap(C0, C1, q) * 2.0 + cntTap(C0, C1, q + st)) * 0.25;
+}
+
+// Glass interior colour of slab I (index ii) at p. *ca ← content coverage.
+// Exponential rim ramp (lensModel 2): 0 at the band's inner edge, 1 at the
+// pill edge, eased in with a smoothstep so the band start has no kink.
+fn expRamp(t : f32, k : f32) -> f32 {
+  return (exp(k * t) - 1.0) / (exp(k) - 1.0) * smoothstep(0.0, 0.35, t);
+}
+
+// Where the slab-content lens maps p (same formula as the content block in
+// glassColor, without dispersion): xy = sample point, z = lens coverage kA.
+// Used to look at the PARENT (the bar) through the same lens, so the bar's
+// own edge/tint is bent exactly like its painted content and does not show a
+// second, unbent copy inside the pill. z = 0 (no lens): unchanged.
+// seeThrough of instance ii (content slot 6 .x), 0 when unset
+fn seeOf(ii : u32) -> f32 {
+  if (7u * ii + 6u >= arrayLength(&cnt)) { return 0.0; }
+  return clamp(cnt[7u * ii + 6u].x, 0.0, 1.0);
+}
+
+fn lensPoint(I : Inst, ii : u32, p : vec2<f32>, g : Geo) -> vec3<f32> {
+  if (7u * ii + 4u >= arrayLength(&cnt)) { return vec3<f32>(p, 0.0); }
+  let C0 = cnt[7u * ii];
+  let k = clamp(C0.x, 0.0, 1.0);
+  if (k <= 0.0 || C0.y < 0.0) { return vec3<f32>(p, 0.0); }
+  let L2 = cnt[7u * ii + 2u];
+  let L4 = cnt[7u * ii + 4u];
+  let rf = clamp(I.optics.x, 0.0, 10.0) * k;
+  let bw = max(g.shortHalf * clamp(L2.x, 0.05, 1.0), 1.0);
+  let tr = 1.0 - clamp(-g.sd / bw, 0.0, 1.0);
+  let M = 1.0 + L2.w * rf;
+  let fo = clamp(L2.z, 1.0, 6.0);
+  let A = clamp(L2.y, 0.0, 2.0) * min(rf / 1.6, 1.0);
+  let cap = L4.z > 0.5 && L4.z < 1.5;
+  let tc = min(tr, 0.985);
+  let sq = sqrt(max(1.0 - tc * tc, 1e-4));
+  var trn = select(pow(tr, fo), (1.0 - sq) / (1.0 - sqrt(1.0 - 0.985 * 0.985)), cap);
+  if (L4.z > 1.5) { trn = expRamp(tr, clamp(L2.z, 0.5, 12.0)); }
+  let shr = 1.0 + max(L4.x, 0.0) * k;
+  let cz = 1.0 + max(L4.y, 0.0) * k * (1.0 - tr);
+  let za = I.rect.xy + vec2<f32>(C0.w, 0.0);
+  let base = za + (p - za) * shr / (max(M, 0.2) * cz);
+  return vec3<f32>(base - g.nr * A * bw * trn, min(1.0, k * 10.0));
+}
+
+fn glassColor(I : Inst, ii : u32, p : vec2<f32>, g : Geo, ca : ptr<function, f32>) -> vec3<f32> {
   let off = refractOf(I, g);
   let prox = 1.0 - clamp(-g.sd / g.shortHalf, 0.0, 1.0);
   let dispIn = clamp(I.optics.w, 0.0, 5.0);
@@ -801,21 +866,140 @@ fn glassColor(I : Inst, ii : u32, p : vec2<f32>, g : Geo) -> vec3<f32> {
   let pi = i32(I.morph.w);
   // pi is a GLOBAL index (layers draw with firstInstance), so bound by the
   // buffer, not this layer's count.
+  // parentBody (content slot 5 .x): for a slab with content, how much of
+  // the parent's BODY (frost + colour ops) it re-applies; 1 = old behaviour,
+  // 0 = only the parent's bend/edges, so its body is its own (clear pill
+  // over a frosted bar)
+  var bodyW = 1.0;
+  if (7u * ii + 5u < arrayLength(&cnt)) {
+    // at rest too: the pill's body stays its own (no jump when the lens fades)
+    let C5 = cnt[7u * ii + 5u];
+    if (C5.y > 0.5) { bodyW = clamp(C5.x, 0.0, 1.0); }
+  }
   if (pi >= 0 && u32(pi) < arrayLength(&inst) && u32(pi) != ii) {
     P = inst[u32(pi)];
-    gP = geoOf(P, p + off);
+    // under a content lens, see the parent through the lens too (edge fix)
+    let lp = lensPoint(I, ii, p, g);
+    gP = geoOf(P, mix(p + off, lp.xy, lp.z));
     aP = 1.0 - smoothstep(-AA_PX, AA_PX, gP.sd);
     if (aP > 0.001) {
       pOff = refractOf(P, gP) * aP;
-      let sP = clamp(P.optics.z, 0.0, 200.0) * aP;
+      let sP = clamp(P.optics.z, 0.0, 200.0) * aP * bodyW;
       sigma = sqrt(sigma * sigma + sP * sP);
     }
   }
   // Per-channel taps only where the R/B split is visible (≥ 0.1 texel).
   let split = length(dR - dB) * texPerCss() > 0.1;
   var c = frost(p + dR + pOff, p + off + pOff, p + dB + pOff, sigma, split);
-  if (aP > 0.001) { c = mix(c, colorOps(P, c, gP), aP); }
-  return colorOps(I, c, g);
+  if (aP > 0.001) { c = mix(c, colorOps(P, c, gP), aP * bodyW); }
+  // Slab content: painted ON the anchor surface (not behind its glass), so it
+  // takes this slab's own bend + dispersion only, not the parent's.
+  if (7u * ii + 4u < arrayLength(&cnt)) {
+    let C0 = cnt[7u * ii];
+    let k = clamp(C0.x, 0.0, 1.0);
+    let kA = min(1.0, k * 10.0); // coverage leads the lens strength
+    if (k > 0.0 && C0.y >= 0.0 && u32(C0.y) < arrayLength(&inst)) {
+      let C1 = cnt[7u * ii + 1u];
+      // lens shape (setContentLens): band, bend, falloff, zoom
+      let L2 = cnt[7u * ii + 2u];
+      // rim look: fringe amount, fringe width px, outline darkness, outline px
+      let L3 = cnt[7u * ii + 3u];
+      // experiments: barShrink (content minified toward the centre inside the
+      // lens), counterZoom (magnifies the centre back, fading out over the rim)
+      let L4 = cnt[7u * ii + 4u];
+      // Content lens, SAME sign as the backdrop (refractOf): a convex lens
+      // samples TOWARD THE CENTRE, so interior content is dragged out and
+      // stretched across the rim band; nothing beyond the edge is pulled in.
+      // Centre flat (zoom ~1). Inward shift S = bend * bw * t^falloff over the
+      // rim band bw; slope falloff*bend < 1 keeps the map monotonic (no fold).
+      // Dispersion splits only that band.
+      let rf = clamp(I.optics.x, 0.0, 10.0) * k;
+      let ctr = I.rect.xy;
+      let bw = max(g.shortHalf * clamp(L2.x, 0.05, 1.0), 1.0);
+      let tr = 1.0 - clamp(-g.sd / bw, 0.0, 1.0);
+      let M = 1.0 + L2.w * rf;
+      let fo = clamp(L2.z, 1.0, 6.0);
+      let A = clamp(L2.y, 0.0, 2.0) * min(rf / 1.6, 1.0);
+      // lensModel (L4.z): 0 = power falloff tr^falloff (default);
+      // 1 = circular-arc (spherical-cap) sag 1 - sqrt(1 - tr^2): displacement
+      // follows the cap's height, steepening only near the rim, and the
+      // dispersion follows the same profile (narrow fringe at the rim)
+      let cap = L4.z > 0.5 && L4.z < 1.5;
+      let tc = min(tr, 0.985);
+      let sq = sqrt(max(1.0 - tc * tc, 1e-4));
+      var trn = select(pow(tr, fo), (1.0 - sq) / (1.0 - sqrt(1.0 - 0.985 * 0.985)), cap);
+      var dtr = select(fo * pow(tr, fo - 1.0), (tc / sq) / (1.0 - sqrt(1.0 - 0.985 * 0.985)), cap);
+      // lensModel 2: exponential ramp (exp(k t) - 1) / (exp(k) - 1) eased in
+      // by smoothstep over the first 35 % of the band (no kink where the band
+      // starts), k = falloff slot (0.5..12); steep near the pill edge
+      if (L4.z > 1.5) {
+        let ek = clamp(L2.z, 0.5, 12.0);
+        trn = expRamp(tr, ek);
+        dtr = (expRamp(min(tr + 0.01, 1.0), ek) - expRamp(max(tr - 0.01, 0.0), ek)) / 0.02;
+      }
+      let S = -A * bw * trn;
+      // fringeSoft (slot 5 .z): spread the split over the whole band (tr, not
+      // the steep profile), widen it, and blur/desaturate it with extra taps
+      let fsft = clamp(cnt[7u * ii + 5u].z, 0.0, 1.0);
+      let dsp = 0.28 * clamp(I.optics.w, 0.0, 5.0) * mix(select(tr, trn, cap), sqrt(tr), fsft) * (1.0 + 1.5 * fsft);
+      let shr = 1.0 + max(L4.x, 0.0) * k;
+      let cz = 1.0 + max(L4.y, 0.0) * k * (1.0 - tr);
+      // zoom anchor (C0.w): magnify about a point dx from the pill centre
+      // (the target tab's centre) instead of the pill centre; 0 = centre
+      let za = ctr + vec2<f32>(C0.w, 0.0);
+      let base = za + (p - za) * shr / (max(M, 0.2) * cz);
+      let fp = abs(1.0 / max(M, 0.2) - A * dtr);
+      let st = g.nr * clamp(fp, 0.0, 24.0) / 3.0;
+      let aa = fp > 1.5;
+      var tG = cntAA(C0, C1, base + g.nr * S, st, aa) * kA;
+      var tR = tG;
+      var tB = tG;
+      if (dsp * abs(S) > 0.05) {
+        tR = cntAA(C0, C1, base + g.nr * S * (1.0 + dsp), st, aa) * kA;
+        tB = cntAA(C0, C1, base + g.nr * S * (1.0 - dsp), st, aa) * kA;
+        if (fsft > 0.001) {
+          let tM1 = cntAA(C0, C1, base + g.nr * S * (1.0 + 0.5 * dsp), st, aa) * kA;
+          let tM2 = cntAA(C0, C1, base + g.nr * S * (1.0 - 0.5 * dsp), st, aa) * kA;
+          let av = (tR + tM1 + tG + tM2 + tB) * 0.2;
+          let fw = 0.75 * fsft;
+          tR = mix(tR, av, fw);
+          tB = mix(tB, av, fw);
+          tG = mix(tG, av, fw);
+        }
+      }
+      c = vec3<f32>(c.r * (1.0 - tR.a) + tR.r, c.g * (1.0 - tG.a) + tG.g, c.b * (1.0 - tB.a) + tB.b);
+      *ca = max(max(tR.a, tG.a), tB.a);
+      // lensOpaque (L4.w): while the lens is on, the pill is opaque glass, so
+      // a backdrop:"dom" underlay (the bar's own DOM edge) does not show
+      // through unbent between the pill rim and the bent bar edge
+      *ca = max(*ca, kA * clamp(L4.w, 0.0, 1.0) * (1.0 - seeOf(ii)));
+      // lens rim: thin outline with a narrow colour fringe just inside it
+      let dpx = -g.sd;
+      let ow = max(L3.w, 0.1);
+      let fr = max(L3.y, 0.1) * (1.0 + 2.0 * fsft);
+      let dark = 1.0 - smoothstep(0.2 * ow, ow, dpx);
+      let e0 = ow + 0.1;
+      let eR = 1.0 - smoothstep(e0, e0 + fr, dpx);
+      let eG = 1.0 - smoothstep(e0 + 0.5 * fr, e0 + 1.5 * fr, dpx);
+      let eB = 1.0 - smoothstep(e0 + fr, e0 + 2.0 * fr, dpx);
+      let fringe = vec3<f32>(eR - eG, eG - 0.5 * (eR + eB), eB - eG) * L3.x * (1.0 - 0.5 * fsft);
+      // outline: dark on dark glass, pale grey on light glass
+      c = mix(c, c * 0.45, dark * kA * clamp(L3.z, 0.0, 1.0) * (1.0 - 0.6 * dot(c, LUMA))) + fringe * kA;
+      *ca = max(*ca, dark * kA * step(0.001, L3.z));
+    }
+  }
+  var res = colorOps(I, c, g);
+  // restDim (slot 5 .w): darker body at rest, fading out with the lens
+  if (7u * ii + 5u < arrayLength(&cnt)) {
+    let C5r = cnt[7u * ii + 5u];
+    if (C5r.y > 0.5 && C5r.w > 0.0) {
+      let kR = min(1.0, clamp(cnt[7u * ii].x, 0.0, 1.0) * 10.0);
+      res = res * (1.0 - clamp(C5r.w, 0.0, 1.0) * (1.0 - kR));
+      // opaque too: otherwise the bar's own grey shows through the dimmed body
+      *ca = max(*ca, (1.0 - kR) * (1.0 - seeOf(ii)));
+    }
+  }
+  return res;
 }
 
 // ---------------- background blit ----------------
@@ -895,8 +1079,28 @@ fn fs_glass(f : GlassOut) -> @location(0) vec4<f32> {
     if (s <= 0.0) { return vec4<f32>(0.0); }
     return vec4<f32>(0.0, 0.0, 0.0, s * op);
   }
-  let inside = glassColor(I, f.ii, p, g);
-  return vec4<f32>(inside * a, a + (1.0 - a) * s) * op;
+  var ca = 0.0;
+  let inside = glassColor(I, f.ii, p, g, &ca);
+  // Content is opaque ink on the surface: a see-through slab (opacity < 1,
+  // e.g. over a DOM underlay) still shows it at full strength.
+  let opE = op + (1.0 - op) * clamp(ca, 0.0, 1.0);
+  var outC = vec4<f32>(inside * a, a + (1.0 - a) * s) * opE;
+  // a seeThrough child pill cuts this slab out under itself (slot 6 .y set by
+  // the packer on the parent only), so the parent's straight edge and body do
+  // not show through the see-through pill
+  if (7u * f.ii + 6u < arrayLength(&cnt) && cnt[7u * f.ii + 6u].y > 0.5) {
+    var cut = 0.0;
+    let n = arrayLength(&inst);
+    for (var j = 0u; j < n; j = j + 1u) {
+      if (j == f.ii || inst[j].morph.w != f32(f.ii)) { continue; }
+      let sj = seeOf(j);
+      if (sj <= 0.0) { continue; }
+      let gj = geoOf(inst[j], p);
+      cut = max(cut, sj * (1.0 - smoothstep(-AA_PX, AA_PX, gj.sd)) * step(1e-4, inst[j].shadow.w));
+    }
+    outC = outC * (1.0 - cut);
+  }
+  return outC;
 }
 `;
 // ==== [/REGION:WGSL_GLASS] ====
@@ -3924,6 +4128,12 @@ function packInstance(f32, i, slab, layerOrigin, parentIndex = -1) {
   return true;
 }
 
+// Content-lens defaults (setContentLens): rim band (x short half-edge), inward
+// bend (slope at the rim = falloff x bend; < 1 = no fold), falloff exponent,
+// centre zoom per refract, fringe amount / width (CSS px), outline darkness /
+// width (CSS px).
+const CONTENT_LENS = { band: 0.55, bend: 0.475, falloff: 2, zoom: 0.02, fringe: 0.5, fringeWidth: 1.2, outline: 0.55, outlineWidth: 1.1, barShrink: 0, counterZoom: 0, lensModel: 0, lensOpaque: 1, anchorDx: 0, parentBody: 1, restDim: 0, fringeSoft: 0, seeThrough: 0 };
+
 const RendererImpl = {
   _initRenderer() {
     this._instCap = MAX_SLABS; // initial capacity only; grows ×2
@@ -3951,8 +4161,11 @@ const RendererImpl = {
         { binding: 1, visibility: F, sampler: { type: "filtering" } },
         { binding: 2, visibility: F, texture: { sampleType: "float" } },
         { binding: 3, visibility: V | F, buffer: { type: "read-only-storage" } },
+        { binding: 4, visibility: F, texture: { sampleType: "float" } },
+        { binding: 5, visibility: F, buffer: { type: "read-only-storage" } },
       ],
     });
+    this._scGpuInit();
     this._pipeLayout = device.createPipelineLayout({ bindGroupLayouts: [this._bgl] });
     this.bgPipeline = device.createRenderPipeline({
       layout: this._pipeLayout,
@@ -4034,11 +4247,13 @@ const RendererImpl = {
     const bg = this._bg;
     const view = this._bgView || bg?.view; // G2: full mip-chain view
     if (!bg || !view) return false;
+    const sc = this._sc;
     if (
       this.bindGroup &&
       this._bindTex === bg.texture &&
       this._bindView === view &&
-      this._bindStorage === this.storageBuffer
+      this._bindStorage === this.storageBuffer &&
+      this._bindSc === sc.gen
     )
       return true;
     this.bindGroup = this.device.createBindGroup({
@@ -4048,11 +4263,14 @@ const RendererImpl = {
         { binding: 1, resource: this.sampler },
         { binding: 2, resource: view },
         { binding: 3, resource: { buffer: this.storageBuffer } },
+        { binding: 4, resource: sc.view },
+        { binding: 5, resource: { buffer: sc.buf } },
       ],
     });
     this._bindTex = bg.texture;
     this._bindView = view;
     this._bindStorage = this.storageBuffer;
+    this._bindSc = sc.gen;
     return true;
   },
 
@@ -4159,7 +4377,8 @@ const RendererImpl = {
       L._bind = null;
     }
     const view = this._bgView || this._bg.view;
-    if (!L._bind || L._bTex !== this._bg.texture || L._bView !== view || L._bSto !== this.storageBuffer) {
+    const sc = this._sc;
+    if (!L._bind || L._bTex !== this._bg.texture || L._bView !== view || L._bSto !== this.storageBuffer || L._bSc !== sc.gen) {
       L._bind = dev.createBindGroup({
         layout: this._bgl,
         entries: [
@@ -4167,11 +4386,14 @@ const RendererImpl = {
           { binding: 1, resource: this.sampler },
           { binding: 2, resource: view },
           { binding: 3, resource: { buffer: this.storageBuffer } },
+          { binding: 4, resource: sc.view },
+          { binding: 5, resource: { buffer: sc.buf } },
         ],
       });
       L._bTex = this._bg.texture;
       L._bView = view;
       L._bSto = this.storageBuffer;
+      L._bSc = sc.gen;
     }
     return L._bind;
   },
@@ -4249,6 +4471,7 @@ const RendererImpl = {
       }
     }
     this.stats.slabsVisible = total;
+    const scSig = this._scPack(visible, total, idx); // slab content (setSlabContent)
 
     const bg = this._bg;
     const outlines = !!(this.debug && this.debug.outlines);
@@ -4263,7 +4486,7 @@ const RendererImpl = {
         const map = this._bgMapping(L);
         const W = L.canvas.width, H = L.canvas.height;
         const last = L._last;
-        let dirty = force || !last || last.n !== n || last.W !== W || last.H !== H;
+        let dirty = force || !last || last.n !== n || last.W !== W || last.H !== H || last.sc !== scSig;
         if (!dirty) for (let k = 0; k < 8; k++) if (map[k] !== last.map[k]) { dirty = true; break; }
         if (!dirty && n > 0) {
           const a = inst, b = last.inst, o = L._first * INST_FLOATS, len = n * INST_FLOATS;
@@ -4297,13 +4520,14 @@ const RendererImpl = {
         device.queue.writeBuffer(L._gbuf, 0, g);
         if (!encoder) {
           if (total > 0) device.queue.writeBuffer(this.storageBuffer, 0, inst, 0, total * INST_FLOATS);
+          if (total > 0) device.queue.writeBuffer(this._sc.buf, 0, this._sc.f32, 0, total * 28);
           encoder = device.createCommandEncoder();
         }
         this.bindGroup = bind;
         this._drawLayer(encoder, L, this._layerTarget(L), L._first, n, tier);
         const keep = last && last.inst.length >= n * INST_FLOATS ? last.inst : new Float32Array(Math.max(n, 4) * INST_FLOATS);
         keep.set(inst.subarray(L._first * INST_FLOATS, (L._first + n) * INST_FLOATS));
-        L._last = { n, W, H, map: Float32Array.from(map), inst: keep };
+        L._last = { n, W, H, map: Float32Array.from(map), inst: keep, sc: scSig };
         drew = true;
         if (L.bg) {
           bgDrew = true;
@@ -4345,8 +4569,7 @@ const RendererImpl = {
         }
       }
     }
-    this._drawn = { origin: { x: 0, y: 0 }, count: total, slabs: visible.slice(0, total), inst: vr };
-    this._rectsUpdated = true;
+    this._drawn = { origin: { x: 0, y: 0 }, count: total, slabs: visible.slice(0, total), inst: vr };    this._rectsUpdated = true;
     this.stats.instancesDrawn = total;
     if (!drew) return false;
     this._drawnCount = total;
@@ -4358,6 +4581,181 @@ const RendererImpl = {
     this.stats.shaderTier = ["mobile", "balanced", "high"][tier];
     this.stats.pixelsShaded = pixels;
     return true;
+  },
+
+  // ---- Slab content (setSlabContent) ---------------------------------------
+  // A page-painted 2D canvas that belongs to a slab's SURFACE (a tab bar's
+  // labels and rim), so the slab itself or a child glass (the tab pill) can
+  // bend it with the real shader: same refract / curve / dispersion offsets
+  // as the backdrop, weighted by the `contentMix` param (0 = off, no cost).
+  // The canvas covers the anchor slab's rect grown by `pad` CSS px, at any
+  // resolution (draw it at devicePixelRatio for crisp text). Its placement is
+  // the anchor's packed instance rect, so it follows the host exactly (G3:
+  // same measurement, same frame). All canvases share ONE atlas texture
+  // (binding 4), re-uploaded only when a canvas is (re)registered or refreshed.
+  _scGpuInit() {
+    const old = this._sc;
+    const dev = this.device;
+    const sc = (this._sc = {
+      recs: old ? old.recs : new Map(), // slab → {canvas, pad, x, y, w, h}
+      dirty: true, ver: old ? old.ver + 1 : 1, gen: (old ? old.gen : 0) + 1,
+      tex: null, view: null, tw: 0, th: 0, buf: null, cap: 0, f32: null,
+    });
+    sc.tex = dev.createTexture({ size: [1, 1], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    sc.view = sc.tex.createView();
+    this._scEnsureCap(Math.max(this._instCap || 16, 16));
+  },
+  _scEnsureCap(n) {
+    const sc = this._sc;
+    if (sc.buf && n <= sc.cap) return;
+    let cap = Math.max(sc.cap || 16, 16);
+    while (cap < n) cap *= 2;
+    sc.buf?.destroy();
+    sc.buf = this.device.createBuffer({ size: cap * 112, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    sc.f32 = new Float32Array(cap * 28);
+    sc.cap = cap;
+    sc.gen++;
+  },
+  // Pack the content atlas (stacked canvases, 2 px gutters) and upload.
+  _scUpload() {
+    const sc = this._sc;
+    sc.dirty = false;
+    for (const s of sc.recs.keys()) if (!this.slabs.includes(s)) sc.recs.delete(s);
+    let W = 1, H = 0;
+    for (const r of sc.recs.values()) {
+      r.w = r.canvas.width | 0;
+      r.h = r.canvas.height | 0;
+      r.x = 0;
+      r.y = H;
+      if (r.w > 0 && r.h > 0) (W = Math.max(W, r.w)), (H += r.h + 2);
+    }
+    H = Math.max(1, H);
+    const lim = this.device.limits.maxTextureDimension2D;
+    if (W > lim || H > lim) {
+      console.warn("LiquidGlass: slab content atlas exceeds the GPU texture limit; content ignored");
+      sc.recs.clear();
+      return;
+    }
+    if (W > sc.tw || H > sc.th || (sc.tw > 1 && W * H * 4 < sc.tw * sc.th)) {
+      sc.tex.destroy();
+      sc.tex = this.device.createTexture({
+        size: [W, H], format: "rgba8unorm",
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+      });
+      sc.view = sc.tex.createView();
+      sc.tw = W;
+      sc.th = H;
+      sc.gen++;
+    }
+    for (const r of sc.recs.values()) {
+      if (!(r.w > 0 && r.h > 0)) continue;
+      try {
+        this.device.queue.copyExternalImageToTexture({ source: r.canvas }, { texture: sc.tex, origin: [r.x, r.y], premultipliedAlpha: true }, [r.w, r.h]);
+      } catch (e) {
+        r.w = r.h = 0;
+        this._reportError?.("slab-content", e);
+      }
+    }
+    sc.ver++;
+    this.stats.slabContentUploads = (this.stats.slabContentUploads | 0) + 1;
+  },
+  // Fill the per-instance content buffer → signature (redraw when it changes).
+  _scPack(visible, total, idx) {
+    const sc = this._sc;
+    this._scEnsureCap(total);
+    if (sc.dirty && sc.recs.size) this._scUpload();
+    else if (sc.dirty) (sc.dirty = false), sc.ver++;
+    const f = sc.f32;
+    f.fill(0, 0, total * 28);
+    // parentBody holds at rest too (the pill's body must not jump when the
+    // lens fades or before its content is first painted)
+    let bsig = "";
+    for (let i = 0; i < total; i++) {
+      const L = visible[i]._contentLens;
+      if (L && ((L.parentBody ?? 1) < 1 || L.restDim > 0)) {
+        f[i * 28 + 20] = L.parentBody ?? 1; f[i * 28 + 21] = 1; f[i * 28 + 23] = L.restDim || 0;
+        bsig += `|b${i}:${f[i * 28 + 20]}:${f[i * 28 + 23]}`;
+      }
+      // seeThrough (slot 6 .x): the pill lets the live page (its own DOM
+      // underlay) through; the parent bar is cut out under it (slot 6 .y on
+      // the parent) so its straight edge never shows through the pill
+      if (L && L.seeThrough > 0) {
+        const pi = visible[i].parentSlab ? idx.get(visible[i].parentSlab) : undefined;
+        f[i * 28 + 24] = Math.min(1, L.seeThrough);
+        if (pi !== undefined && pi < total) f[pi * 28 + 25] = 1;
+        bsig += `|s${i}:${f[i * 28 + 24]}:${pi}`;
+      }
+    }
+    if (!sc.recs.size) return sc.ver + bsig;
+    let sig = sc.ver + "|" + sc.gen + bsig;
+    for (let i = 0; i < total; i++) {
+      const s = visible[i];
+      const o = i * 28;
+      f[o + 1] = -1;
+      const k = s.current.contentMix;
+      if (!(k > 0)) continue;
+      const a = sc.recs.has(s) ? s : s.parentSlab && sc.recs.has(s.parentSlab) ? s.parentSlab : null;
+      const r = a && sc.recs.get(a);
+      const ai = a ? idx.get(a) : undefined;
+      if (!r || !(r.w > 0) || ai === undefined || this._slabLayer(a) !== this._slabLayer(s)) continue;
+      f[o] = Math.min(1, k);
+      f[o + 1] = ai;
+      f[o + 2] = r.pad;
+      f[o + 3] = (s._contentLens && s._contentLens.anchorDx) || 0;
+      f[o + 4] = r.x / sc.tw;
+      f[o + 5] = r.y / sc.th;
+      f[o + 6] = (r.x + r.w) / sc.tw;
+      f[o + 7] = (r.y + r.h) / sc.th;
+      const L = s._contentLens || CONTENT_LENS;
+      f[o + 8] = L.band; f[o + 9] = L.bend; f[o + 10] = L.falloff; f[o + 11] = L.zoom;
+      f[o + 12] = L.fringe; f[o + 13] = L.fringeWidth; f[o + 14] = L.outline; f[o + 15] = L.outlineWidth;
+      f[o + 16] = L.barShrink; f[o + 17] = L.counterZoom; f[o + 18] = L.lensModel || 0; f[o + 19] = L.lensOpaque ?? 1; f[o + 22] = L.fringeSoft || 0;
+      sig += `|${i}:${f[o]}:${ai}:${L.v || 0}`;
+    }
+    return sig;
+  },
+
+  // Public: engine.setContentLens(slabOrHost, {band, bend, falloff, zoom,
+  // fringe, fringeWidth, outline, outlineWidth}) tunes how THIS slab bends
+  // slab content (defaults CONTENT_LENS; null resets). Live, no reload.
+  setContentLens(target, opts) {
+    const s = target instanceof Element ? this.slabs.find((x) => x.host === target) : target;
+    if (!s) return false;
+    if (!opts) delete s._contentLens;
+    else {
+      const L = { ...CONTENT_LENS, ...(s._contentLens || {}) };
+      for (const k of Object.keys(CONTENT_LENS)) if (Number.isFinite(+opts[k])) L[k] = +opts[k];
+      L.v = (s._contentLens?.v || 0) + 1;
+      s._contentLens = L;
+    }
+    this._dirty();
+    return true;
+  },
+
+  // Public: engine.setSlabContent(slabOrHost, canvas | null, {pad}) registers
+  // (or removes) the content canvas of a slab. Call refreshSlabContent(slab)
+  // after repainting it. → true when the renderer can use it.
+  setSlabContent(target, canvas, opts = {}) {
+    const s = target instanceof Element ? this.slabs.find((x) => x.host === target) : target;
+    if (!s || !this._sc) return false;
+    if (!canvas) {
+      if (this._sc.recs.delete(s)) (this._sc.dirty = true), this._dirty();
+      return true;
+    }
+    if (!(canvas instanceof HTMLCanvasElement) && !(typeof OffscreenCanvas !== "undefined" && canvas instanceof OffscreenCanvas)) {
+      throw new TypeError("setSlabContent: canvas expected");
+    }
+    this._sc.recs.set(s, { canvas, pad: Math.max(0, +opts.pad || 0), x: 0, y: 0, w: 0, h: 0 });
+    this._sc.dirty = true;
+    this._dirty();
+    return true;
+  },
+  refreshSlabContent(target) {
+    if (!this._sc) return;
+    const s = target instanceof Element ? this.slabs.find((x) => x.host === target) : target;
+    if (s && !this._sc.recs.has(s)) return;
+    this._sc.dirty = true;
+    this._dirty();
   },
 };
 // ==== [/REGION:RENDERER] ====
@@ -4406,7 +4804,11 @@ const DOM_LENS_ALPHA = 0.2; // ...over a refracting one: keep the rim, don't vei
 const LENS_REBUILD_MS = 120; // a resizing slab stretches its old map until it settles
 const canLens = () => !!navigator.userAgentData?.brands?.some((b) => b.brand === "Chromium");
 
-function lensMap(w, h, radius, curve) {
+function lensMap(W, H, radius, curve) {
+  // drawn at device resolution (smooth steps when the browser stretches it)
+  const k = Math.min(3, Math.max(1, window.devicePixelRatio || 1));
+  const w = Math.max(1, Math.round(W * k)), h = Math.max(1, Math.round(H * k));
+  radius *= k;
   const canvas = document.createElement("canvas");
   canvas.width = w;
   canvas.height = h;
@@ -4460,7 +4862,10 @@ class DomLens {
       channel("r", "1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0") +
       channel("g", "0 0 0 0 0 0 1 0 0 0 0 0 0 0 0 0 0 0 1 0") +
       channel("b", "0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 0 0 1 0") +
-      `<feBlend in="r" in2="g" mode="screen"/><feBlend in2="b" mode="screen"/></filter>`;
+      `<feBlend in="r" in2="g" mode="screen"/><feBlend in2="b" mode="screen"/>` +
+      // feDisplacementMap samples nearest-neighbour: bent text comes out
+      // stair-stepped. A sub-pixel blur after it smooths the steps.
+      `<feGaussianBlur stdDeviation="0.6"/></filter>`;
     document.body.appendChild(this.svg);
     this.filter = this.svg.querySelector("filter");
     this.image = this.svg.querySelector("feImage");
@@ -4489,7 +4894,7 @@ class DomLens {
       this.maps.g.setAttribute("scale", 2 * max);
       this.maps.b.setAttribute("scale", 2 * max * (1 - split));
     }
-    const key = [W, H, Math.round(radius), curve.toFixed(1)].join();
+    const key = [W, H, Math.round(radius), curve.toFixed(1), window.devicePixelRatio || 1].join();
     if (key === this.key) return;
     const build = () => this.image.setAttribute("href", lensMap(W, H, radius, curve));
     clearTimeout(this.timer);
@@ -4582,6 +4987,7 @@ const LayersImpl = {
       params: Object.keys(PARAM_SPEC),
       content: true, // G2: addContent / removeContent
       bgAware: true, // B1: adaptive glass ("tone" event, data-lg-tone, --lg-bg-lum)
+      slabContent: true, // setSlabContent / refreshSlabContent + param contentMix
     };
   },
 
@@ -4745,8 +5151,23 @@ const LayersImpl = {
         const blur = Math.max(2, Math.min(40, fr > 0 ? fr : 12));
         const sat = Number.isFinite(p.saturation) && p.saturation > 0 ? p.saturation : 1.4;
         // Refract only the outermost glass: a nested slab would bend the bend.
-        const lens = this._domRefraction && !s.parentSlab && p.refract > 0;
-        const k = [x.toFixed(2), y.toFixed(2), w.toFixed(2), h.toFixed(2), blur.toFixed(1), sat, s._g5Radius, z, s.opacity, lens && [p.refract, p.curve, p.dispersion, fr].join()].join();
+        // (a seeThrough pill is the exception: the bar's underlay has a hole
+        // under it, so the pill bends the page itself instead of bending the bend)
+        const lens = this._domRefraction && p.refract > 0 && (!s.parentSlab || !!(s._contentLens && s._contentLens.seeThrough > 0));
+        // seeThrough child (tabs pill): hole in this underlay under the pill,
+        // which shows the page through its own underlay instead (no bar edge)
+        let hole = "";
+        for (const c of this.slabs) {
+          if (c.parentSlab !== s || !(c._contentLens && c._contentLens.seeThrough > 0) || !c.geom || !((c.opacity ?? 1) > 0)) continue;
+          const cg = c.geom, cs = c.scale ?? 1, cw = cg.w * cs, ch = cg.h * cs;
+          let cx = cg.x + cg.w * 0.5 - cw * 0.5, cy = cg.y + cg.h * 0.5 - ch * 0.5;
+          if (fixed) (cx -= sx), (cy -= sy);
+          else (cx -= this._bandOff.x), (cy -= this._bandOff.y);
+          const rr = Math.min(cw, ch) / 2, r2 = (n) => Math.round(n * 100) / 100;
+          const hx = cx - x, hy = cy - y;
+          hole += `M${r2(hx + rr)} ${r2(hy)}H${r2(hx + cw - rr)}A${r2(rr)} ${r2(rr)} 0 0 1 ${r2(hx + cw - rr)} ${r2(hy + ch)}H${r2(hx + rr)}A${r2(rr)} ${r2(rr)} 0 0 1 ${r2(hx + rr)} ${r2(hy)}Z`;
+        }
+        const k = [x.toFixed(2), y.toFixed(2), w.toFixed(2), h.toFixed(2), blur.toFixed(1), sat, s._g5Radius, z, s.opacity, lens && [p.refract, p.curve, p.dispersion, fr].join(), hole].join();
         if (k === d._k) continue;
         d._k = k;
         let bf = `blur(${blur}px) saturate(${sat})`;
@@ -4769,6 +5190,11 @@ const LayersImpl = {
           backdropFilter: bf,
           webkitBackdropFilter: bf,
         });
+        if (hole || d._hole) {
+          const mi = hole ? `url("data:image/svg+xml,${encodeURIComponent(`<svg xmlns='http://www.w3.org/2000/svg' width='${w}' height='${h}'><path fill-rule='evenodd' d='M0 0H${w}V${h}H0Z${hole}'/></svg>`)}")` : "";
+          Object.assign(d.style, { maskImage: mi, webkitMaskImage: mi, maskSize: "100% 100%", webkitMaskSize: "100% 100%", maskRepeat: "no-repeat", webkitMaskRepeat: "no-repeat" });
+          d._hole = hole;
+        }
       }
     }
     for (const [s, d] of U) {

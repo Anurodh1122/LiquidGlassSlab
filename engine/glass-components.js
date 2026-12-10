@@ -150,18 +150,28 @@
       else last = 0;
     }
     function schedule() {
+      // a destroyed engine never fires beforeframe again: fall back to rAF
+      if (hooked && hooked._destroyed) { hooked = null; hookSeen = false; }
       if (hookSeen && hooked) {
         try { (hooked.kick ? hooked.kick() : hooked._kick && hooked._kick("lg-ui")); } catch (e) {}
-        return;
       }
+      // own rAF as a backstop: if the engine does not run a frame (device
+      // still starting, a freshly created engine after Glass off -> on), the
+      // springs still step; beforeframe cancels it when the engine does run
       if (!raf) raf = requestAnimationFrame(frame);
     }
     return {
+      // The loop is module-level (the script loads once per page), so a new
+      // engine (Glass view off -> on) must replace the old one: keeping the
+      // destroyed engine meant schedule() kicked a dead engine and no mover
+      // stepped again (no lens, no slide motion until a hard reload).
       hook(engine) {
-        if (hooked || typeof engine.on !== "function") return;
+        if (hooked === engine || typeof engine.on !== "function") return;
         hooked = engine;
+        hookSeen = false;
         try {
           engine.on("beforeframe", (d) => {
+            if (hooked !== engine) return;
             hookSeen = true;
             if (raf) { cancelAnimationFrame(raf); raf = 0; }
             frame((d && d.now) || performance.now());
@@ -218,7 +228,47 @@
       const w0 = g("w", el.offsetWidth), h0 = g("h", el.offsetHeight);
       const k = this.liquidScale ? this.liquidScale(useTargets) : 1;
       const x = pr.left + op.clientLeft + el.offsetLeft + g("x", 0), y = pr.top + op.clientTop + el.offsetTop + g("y", 0);
-      return { x: x - (w0 * (k - 1)) / 2, y: y - (h0 * (k - 1)) / 2, w: w0 * k, h: h0 * k };
+      let w = w0 * k, h = h0 * k;
+      // liquidRound (tabs refractContent): while ACTIVE the pill becomes a
+      // short bubble (width = round x height) centred on the pill's centre
+      if (this.liquidRound && this.p.a) {
+        const a = clamp(useTargets ? this.p.a.t : this.p.a.x, 0, 1);
+        w += (h * this.liquidRound - w) * a;
+      }
+      // liquidGrowY: extra vertical growth while ACTIVE (bubble taller than bar)
+      if (this.liquidGrowY && this.liquidGrowY !== 1 && this.p.a) {
+        const a = clamp(useTargets ? this.p.a.t : this.p.a.x, 0, 1);
+        h *= 1 + (this.liquidGrowY - 1) * a;
+      }
+      let rx = x + (w0 - w) / 2;
+      // liquidEndOverhang (fraction of bar height): at the first / last tab the
+      // lensed bubble moves outward until it passes the bar end by this much, so
+      // the bar's own end sits inside the lens. Ramps in over the last 35% of a
+      // pill width, scales with the lens amount (resting pill does not move).
+      let oh = 0;
+      if (this.liquidEndOverhang > 0 && this.p.a) {
+        const a = clamp(useTargets ? this.p.a.t : this.p.a.x, 0, 1);
+        const tabs = op.querySelectorAll('[role="tab"]');
+        if (a > 0 && tabs.length) {
+          const full = this.liquidEndOverhang * op.clientHeight;
+          const first = tabs[0], last = tabs[tabs.length - 1], px = el.offsetLeft + g("x", 0);
+          const near = (d) => { const t = clamp(1 - d / (0.35 * w0 || 1), 0, 1); return t * t * (3 - 2 * t); };
+          const grow = (w - w0) / 2; // how far each side already extends past the pill
+          const dl = Math.max(0, first.offsetLeft - grow + full);
+          const dr = Math.max(0, op.clientWidth - (last.offsetLeft + last.offsetWidth) - grow + full);
+          rx += (near(last.offsetLeft + last.offsetWidth - (px + w0)) * dr - near(px - first.offsetLeft) * dl) * a;
+          oh = full * a;
+        }
+      }
+      // liquidClampX (0..1): keep the bubble's sides inside the bar (shift,
+      // don't shrink) so at the bar ends its rim does not sit outside the bent
+      // bar edge as a second outline
+      if (this.liquidClampX > 0) {
+        const L = pr.left + op.clientLeft - oh, R = pr.left + op.clientLeft + op.clientWidth + oh;
+        const sh = w >= R - L ? (L + R) / 2 - (rx + w / 2) : rx < L ? L - rx : rx + w > R ? R - (rx + w) : 0;
+        rx += sh * Math.min(1, this.liquidClampX);
+      }
+      return { x: rx, y: y + (h0 - h) / 2, w, h };
     }
     _engineGo(instant, spring) {
       const sl = this._eslab();
@@ -265,6 +315,12 @@
           q.v += a * h;
           q.x += q.v * h;
         }
+        // the liquid REST<->ACTIVE amount releases monotonically: once it
+        // reaches REST it stays there. An underdamped release used to dip
+        // below 0 and spring back above it, so the lens, labels mask, colour
+        // shift and bubble size switched back on for ~200 ms at the end of
+        // every move (the settle flicker / jitter)
+        if (n === "a" && q.t <= 0 && q.x <= q.t) { q.x = q.t; q.v = 0; }
         const small = n === "s" || n === "o" || n === "a";
         if (Math.abs(q.x - q.t) < (small ? 0.0008 : 0.04) && Math.abs(q.v) < (small ? 0.02 : 2)) {
           q.x = q.t;
@@ -313,8 +369,10 @@
     return o;
   }
   function makeLiquid(mv, surface, opts = {}) {
-    const S = opts.scale || 1.32, axis = opts.axis || "x";
-    const rest = merge(LIQUID_REST, opts.rest), act = merge(LIQUID_ACTIVE, opts.active);
+    let S = opts.scale || 1.32;
+    const axis = opts.axis || "x";
+    let rest = merge(LIQUID_REST, opts.rest), act = merge(LIQUID_ACTIVE, opts.active);
+    let kOn = opts.growStiffness || 520, kOff = opts.releaseStiffness || 300;
     let lastA = -1;
     if (!mv.p.a) mv.p.a = { x: 0, t: 0, v: 0 };
     const user = mv.onStep;
@@ -327,9 +385,10 @@
       const base = 1 + (S - 1) * a;
       const along = Math.round(base * (1 + st) * 1000) / 1000, across = Math.round(base * (1 - 0.45 * st) * 1000) / 1000;
       if (!m._driving) m.el.style.scale = axis === "x" ? `${along} ${across}` : `${across} ${along}`;
-      if (Math.abs(a - lastA) > 0.01 && surface.mode === "engine" && surface.slab) {
-        lastA = a;
-        try { surface.ui.engine.update(surface.slab, lerpParams(rest, act, clamp(a, 0, 1))); } catch (e) {}
+      // (also land exactly on REST, so no residue such as contentMix 0.009)
+      if ((Math.abs(a - lastA) > 0.01 || (a < 0.001 && lastA !== 0)) && surface.mode === "engine" && surface.slab) {
+        lastA = a < 0.001 ? 0 : a;
+        try { surface.ui.engine.update(surface.slab, lerpParams(rest, act, clamp(lastA, 0, 1))); } catch (e) {}
       }
       if (user) user(m);
     };
@@ -342,9 +401,420 @@
     surface.params = merge(surface.params, rest);
     return {
       activate(on) {
-        mv.to({ a: on ? 1 : 0 }, REDUCED.matches ? { stiffness: 900, damping: 1 } : { stiffness: on ? 520 : 300, damping: on ? 0.75 : 0.5 });
+        mv.to({ a: on ? 1 : 0 }, REDUCED.matches ? { stiffness: 900, damping: 1 } : { stiffness: on ? kOn : kOff, damping: on ? 0.75 : 0.5 });
+      },
+      // live re-tune (tabs refractContent tuning): scale, rest/active params,
+      // spring stiffness; re-applied on the next step
+      set(o = {}) {
+        if (o.scale > 0) S = o.scale;
+        if (o.rest) rest = merge(rest, o.rest);
+        if (o.active) act = merge(act, o.active);
+        if (o.growStiffness > 0) kOn = o.growStiffness;
+        if (o.releaseStiffness > 0) kOff = o.releaseStiffness;
+        lastA = -1;
+        if (mv.onStep) mv.onStep(mv);
       },
     };
+  }
+
+  // ---------------------------------------------------- tab content lens ----
+  // tabs({refractContent:true}): the bar's rim and tab labels are painted into
+  // a canvas at devicePixelRatio (page font, size, colour, letter-spacing,
+  // read from the DOM at paint time) and registered as the bar slab's content
+  // (engine.setSlabContent). The sliding pill's `contentMix` rises with its
+  // liquid ACTIVE state, so the engine's own shader bends that copy with the
+  // pill's refract / curve / dispersion. The DOM labels stay (a11y, layout,
+  // crisp text at rest); only inside the pill's span are they cross-faded to
+  // 1 - contentMix (a mask on the bar host, removed at rest), so the visible
+  // text is always DOM + glass copy = one label, never two. Needs an engine
+  // with capabilities.slabContent and both surfaces in engine mode; otherwise
+  // nothing changes.
+  const CONTENT_PAD = 18;
+  // Live-tunable look of the refractContent pill (tabs.tune / o.tune). Lens
+  // keys go to engine.setContentLens; the rest are liquid ACTIVE params,
+  // geometry and timing; rim / overhang are canvas paint alphas.
+  const TAB_TUNE = {
+    band: 0.7, bend: 0.47, falloff: 2, zoom: 0.02, // rim band, bend, falloff, centre zoom
+    fringe: 0.8, fringeWidth: 1.6, outline: 0.55, outlineWidth: 1.1, // rim look
+    refract: 1.6, dispersion: 1.4, tint: 0.07, specular: 0.8, // glass
+    shadowDark: 0.22, shadowSpread: 0.7, shadowThick: 3, // drop shadow
+    scale: 1.7, round: 1.55, hold: 420, grow: 520, release: 300, // shape, timing
+    rim: 0.45, overhang: 1, // bar outline alpha, page band alpha (canvas)
+    growY: 1, barShrink: 0, counterZoom: 0, // experiments (1 / 0 / 0 = off)
+    rimWidth: 1, rimShadow: 0, rimShadowBlur: 10, rimShadowY: 3, // bar rim + halo in the content copy
+    frost: -1, tintAmount: -1, // pill body (-1 = engine default), e.g. milky in light themes
+    zoomAnchor: 0, // 0..1: magnify (zoom) about the pill centre (0) .. the selected tab's centre (1)
+    clampX: 0, // 0..1: keep the lensed bubble's sides inside the bar (no second outline at the ends)
+    endOverhang: 0, // fraction of bar height the lensed bubble passes the bar ends at the first / last tab (0 = off)
+    restDim: 0, // 0..1: darken the pill body at rest (fades out as the lens comes on)
+    fringeSoft: 0, // 0..1: soften the content colour split (wider, blurred, less saturated)
+    seeThrough: 0, // 0..1: lensed/resting pill lets the live page through (DOM backdrop); the bar is cut out under it
+    parentBody: 1, // 0..1: how much of the bar's body (frost, tint) the lensed pill re-applies; 0 = pill body is its own
+    lensOpaque: 1, // pill opaque while lensed (hides the DOM underlay's unbent edge); 0 = old see-through
+    lensModel: 0, // content lens profile: 0 power falloff, 1 spherical-cap sag, 2 exponential ramp (A/B)
+    expK: 5, // lensModel 2: steepness k of (exp(k t) - 1) / (exp(k) - 1)
+    colorShift: 1, // label colours blend with the pill's overlap while it moves (0 = hard swap)
+  }; // CSS px around the bar: rim + anti-aliasing room
+  function tabContent(c, el, bar, indicator, liq, tabsOf, o, T, activeOf) {
+    const engine = bar.ui.engine;
+    if (!engine || !engine.capabilities || !engine.capabilities.slabContent || typeof engine.setSlabContent !== "function") return;
+    const canvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    let pad = CONTENT_PAD, slabPad = 0;
+    let slab = null, on = false, raf = 0, queued = 0, masked = false;
+    // colour shift: per-tab selected weight (0 neutral .. 1 selected) from the
+    // pill's overlap with each tab; DOM tabs get an inline blended colour
+    // while moving and the content canvas repaints with it. At rest every
+    // weight is 0/1 and the inline colours are cleared (exact CSS colours).
+    let selW = null, shiftOn = false, cSel = null, cNeu = null;
+    const rimOpt = o.contentRim;
+
+    function paint() {
+      queued = 0;
+      on = false;
+      if (bar.mode !== "engine" || indicator.mode !== "engine" || !bar.slab || !indicator.slab || !el.isConnected) {
+        if (slab) try { engine.setSlabContent(slab, null); } catch (e) {}
+        slab = null;
+        return;
+      }
+      const br = el.getBoundingClientRect();
+      if (!(br.width > 0 && br.height > 0)) return;
+      // widen the pad when the bubble may overhang the bar ends
+      const dpr = window.devicePixelRatio || 1, P = T.endOverhang > 0 ? Math.max(CONTENT_PAD, Math.ceil(T.endOverhang * br.height) + 8) : CONTENT_PAD;
+      pad = P;
+      const cw = Math.max(1, Math.round((br.width + 2 * P) * dpr)), ch = Math.max(1, Math.round((br.height + 2 * P) * dpr));
+      if (canvas.width !== cw || canvas.height !== ch) (canvas.width = cw), (canvas.height = ch);
+      // exact CSS → canvas map (the engine stretches the canvas over rect + pad)
+      ctx.setTransform(cw / (br.width + 2 * P), 0, 0, ch / (br.height + 2 * P), 0, 0);
+      ctx.clearRect(0, 0, br.width + 2 * P, br.height + 2 * P);
+      ctx.translate(P, P);
+      const bcs = getComputedStyle(el);
+      // the page around the bar (opaque): where the bubble bulges past the bar
+      // it shows the page there, and the bar's edge between the two
+      const pageBg = (() => {
+        for (const n of [document.body, document.documentElement]) {
+          const v = n && getComputedStyle(n).backgroundColor;
+          if (v && !/^(transparent|rgba\(0, 0, 0, 0\))$/.test(v)) return v;
+        }
+        return null;
+      })();
+      const rr = Math.min(br.height / 2, br.width / 2, parseFloat(bcs.borderTopLeftRadius) || br.height / 2);
+      if (pageBg && o.contentBackdrop !== false) {
+        ctx.save();
+        ctx.fillStyle = typeof o.contentBackdrop === "string" ? o.contentBackdrop : pageBg;
+        ctx.globalAlpha = T.overhang;
+        ctx.beginPath();
+        ctx.rect(-P, -P, br.width + 2 * P, br.height + 2 * P);
+        if (ctx.roundRect) ctx.roundRect(0, 0, br.width, br.height, rr);
+        else ctx.rect(0, 0, br.width, br.height);
+        ctx.fill("evenodd");
+        ctx.restore();
+      }
+      // the bar's rim: what the lens pulls inward when it bulges over the edge
+      if (rimOpt !== false) {
+        const r = Math.min(br.height / 2, br.width / 2, parseFloat(bcs.borderTopLeftRadius) || br.height / 2);
+        ctx.save();
+        ctx.strokeStyle = typeof rimOpt === "string" ? rimOpt : bcs.color;
+        if (typeof rimOpt !== "string") ctx.globalAlpha = T.rim;
+        const lw = T.rimWidth > 0 ? T.rimWidth : 1;
+        ctx.lineWidth = lw;
+        ctx.beginPath();
+        if (ctx.roundRect) ctx.roundRect(lw / 2, lw / 2, br.width - lw, br.height - lw, Math.max(0, r - lw / 2));
+        else ctx.rect(0.5, 0.5, br.width - 1, br.height - 1);
+        ctx.stroke();
+        ctx.restore();
+      }
+      // rimShadow: a soft dark halo just outside the bar in the content copy,
+      // so the lens has the bar's shadow to bend near the rim (light themes,
+      // where a white bar on white has nothing else to refract). 0 = off.
+      if (T.rimShadow > 0) {
+        const r = Math.min(br.height / 2, br.width / 2, parseFloat(bcs.borderTopLeftRadius) || br.height / 2), F = 10000;
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(-P, -P, br.width + 2 * P, br.height + 2 * P);
+        if (ctx.roundRect) ctx.roundRect(0, 0, br.width, br.height, r); else ctx.rect(0, 0, br.width, br.height);
+        ctx.clip("evenodd");
+        ctx.shadowColor = `rgba(0,0,0,${Math.min(1, T.rimShadow)})`;
+        ctx.shadowBlur = T.rimShadowBlur * dpr;
+        ctx.shadowOffsetX = F * dpr;
+        ctx.shadowOffsetY = (T.rimShadowY || 0) * dpr;
+        ctx.fillStyle = "#000";
+        ctx.beginPath();
+        if (ctx.roundRect) ctx.roundRect(-F, 0, br.width, br.height, r); else ctx.rect(-F, 0, br.width, br.height);
+        ctx.fill();
+        ctx.restore();
+      }
+      // TEST ONLY (lens scoring harness): window.LG_CONTENT_SCENE(ctx, w, h)
+      // paints a synthetic scene (shapes drawn in code) instead of the labels
+      if (typeof window.LG_CONTENT_SCENE === "function") {
+        try { window.LG_CONTENT_SCENE(ctx, br.width, br.height, selW || tabsOf().map((x) => (x.getAttribute("aria-selected") === "true" ? 1 : 0))); } catch (e) { console.warn(e); }
+        return finish();
+      }
+      // debug: {contentDebug:true} or window.LG_CONTENT_DEBUG paints a test
+      // pattern (grid, rings, thick coloured bars, a word) to verify the bend
+      if (o.contentDebug || window.LG_CONTENT_DEBUG) {
+        ctx.lineWidth = 1;
+        ctx.strokeStyle = bcs.color;
+        for (let x = 0; x <= br.width; x += 8) { ctx.beginPath(); ctx.moveTo(x, -P); ctx.lineTo(x, br.height + P); ctx.stroke(); }
+        for (let y = -P; y <= br.height + P; y += 8) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(br.width, y); ctx.stroke(); }
+        ctx.lineWidth = 4;
+        ctx.strokeStyle = "#e33"; ctx.beginPath(); ctx.moveTo(0, br.height / 2); ctx.lineTo(br.width, br.height / 2); ctx.stroke();
+        ctx.strokeStyle = "#33e";
+        for (let x = 20; x < br.width; x += 40) { ctx.beginPath(); ctx.moveTo(x, -P); ctx.lineTo(x, br.height + P); ctx.stroke(); }
+        return finish();
+      }
+      const lsOk = "letterSpacing" in ctx;
+      for (const t of tabsOf()) {
+        const tw = document.createTreeWalker(t, NodeFilter.SHOW_TEXT);
+        for (let n = tw.nextNode(); n; n = tw.nextNode()) {
+          const host = n.parentElement;
+          if (!host || !n.data.trim()) continue;
+          const cs = getComputedStyle(host);
+          if (cs.visibility === "hidden" || cs.display === "none") continue;
+          const range = document.createRange();
+          range.selectNodeContents(n);
+          const rects = range.getClientRects();
+          if (!rects.length) continue;
+          const r = rects[0];
+          let text = n.data.replace(/\s+/g, " ").trim();
+          if (cs.textTransform === "uppercase") text = text.toUpperCase();
+          else if (cs.textTransform === "lowercase") text = text.toLowerCase();
+          ctx.font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+          ctx.fillStyle = cs.color;
+          ctx.globalAlpha = +cs.opacity || 1;
+          ctx.textBaseline = "alphabetic";
+          const ls = parseFloat(cs.letterSpacing) || 0;
+          const m = ctx.measureText(text);
+          const asc = m.fontBoundingBoxAscent ?? m.actualBoundingBoxAscent;
+          const x = r.left - br.left, y = r.top - br.top + asc;
+          if (lsOk || !ls) {
+            if (lsOk) ctx.letterSpacing = ls + "px";
+            ctx.fillText(text, x, y);
+          } else {
+            let cx = x;
+            for (const ch1 of text) {
+              ctx.fillText(ch1, cx, y);
+              cx += ctx.measureText(ch1).width + ls;
+            }
+          }
+          ctx.globalAlpha = 1;
+          if (lsOk) ctx.letterSpacing = "0px";
+        }
+      }
+      finish();
+    }
+    function finish() {
+      try {
+        if (bar.slab !== slab || pad !== slabPad) {
+          if (slab) engine.setSlabContent(slab, null);
+          slab = bar.slab;
+          on = engine.setSlabContent(slab, canvas, { pad }) !== false;
+          slabPad = pad;
+        } else {
+          engine.refreshSlabContent(slab);
+          on = true;
+        }
+      } catch (e) {
+        on = false;
+      }
+      if (!on) slab = null;
+    }
+    const repaint = () => { if (!queued) queued = requestAnimationFrame(paint); };
+
+    // DOM labels inside the pill's span: opacity 1 - contentMix (the engine's
+    // own, eased value), so DOM + glass copy always sum to one label.
+    function unmask() {
+      if (!masked) return;
+      masked = false;
+      el.style.maskImage = el.style.webkitMaskImage = "";
+    }
+    const rgbOf = (c) => (c.match(/[\d.]+/g) || [0, 0, 0, 1]).map(Number);
+    function shiftColors(busy) {
+      const tabs = tabsOf();
+      if (!busy || !(T.colorShift > 0)) {
+        if (shiftOn) {
+          shiftOn = false;
+          selW = null;
+          for (const x of tabs) x.style.color = "";
+          repaint();
+        }
+        return;
+      }
+      if (!shiftOn) {
+        // the CSS colours at the moment the move starts (selection already flipped)
+        const sel = tabs.find((x) => x.getAttribute("aria-selected") === "true"), neu = tabs.find((x) => x !== sel);
+        if (!sel || !neu) return;
+        cSel = rgbOf(getComputedStyle(sel).color);
+        cNeu = rgbOf(getComputedStyle(neu).color);
+        shiftOn = true;
+      }
+      // the pill's own (unscaled) footprint from the mover, in offset px: the
+      // same progress value that drives the glass, and = the tab at rest
+      const mv = indicator.mover, bl = mv.get("x"), bw = mv.get("w");
+      const w = tabs.map((x) => {
+        const ov = Math.max(0, Math.min(bl + bw, x.offsetLeft + x.offsetWidth) - Math.max(bl, x.offsetLeft));
+        const f = Math.min(1, ov / Math.max(1, Math.min(bw, x.offsetWidth)));
+        const sm = f * f * (3 - 2 * f);
+        const sel = x.getAttribute("aria-selected") === "true" ? 1 : 0;
+        return Math.round((sel + (sm - sel) * T.colorShift) * 200) / 200;
+      });
+      if (selW && w.every((v, i) => v === selW[i])) return;
+      selW = w;
+      tabs.forEach((x, i) => {
+        const m = cNeu.map((v, j) => (j < 3 ? Math.round(v + (cSel[j] - v) * w[i]) : v + ((cSel[j] ?? 1) - v) * w[i]));
+        x.style.color = `rgb(${m[0]} ${m[1]} ${m[2]}${m.length > 3 ? " / " + m[3] : ""})`;
+      });
+      if (!queued) paint();
+    }
+    // zoomAnchor: the lens magnifies about the selected tab's centre (as the
+    // reference does mid-slide), passed as an x offset from the pill centre
+    let lastDx = null;
+    // lensModel 2 carries its k in the falloff slot
+    const lensOpts = () => (T.lensModel === 2 ? { ...T, falloff: T.expK } : T);
+    function anchor() {
+      if (!indicator.slab || typeof engine.setContentLens !== "function") return;
+      let dx = 0;
+      if (T.zoomAnchor > 0 && indicator.mover && indicator.mover._rect) {
+        const g = indicator.mover._rect(false), sel = tabsOf().find((x) => x.getAttribute("aria-selected") === "true");
+        if (sel) { const r = sel.getBoundingClientRect(); dx = (r.left + r.width / 2 - (g.x + g.w / 2)) * T.zoomAnchor; }
+      }
+      dx = Math.round(dx * 10) / 10;
+      if (dx === lastDx) return;
+      lastDx = dx;
+      try { engine.setContentLens(indicator.slab, { ...lensOpts(), anchorDx: dx }); } catch (e) {}
+    }
+    function track() {
+      raf = 0;
+      const s = indicator.slab;
+      const k = on && s && s.current ? Math.min(1, Math.max(0, s.current.contentMix || 0)) : 0;
+      const busy = (indicator.mover && indicator.mover.moving && indicator.mover.moving()) || (indicator.mover && indicator.mover.get("a") > 0.001);
+      shiftColors(busy || pinned);
+      anchor();
+      if (k < 0.002) {
+        unmask();
+        if (busy) raf = requestAnimationFrame(track);
+        return;
+      }
+      const a = el.getBoundingClientRect(), b = indicator.el.getBoundingClientRect();
+      // follow the glass, not the host box: the engine's velocity stretch
+      // (slab.deform, same formula as WGSL geoOf) widens it, more at the lead
+      let L = b.left - a.left, R = b.right - a.left;
+      const d = s.deform;
+      if (d && d.amt && Math.abs(d.dx) > 1e-3) {
+        const hw = (R - L) / 2, cx = L + hw, st = Math.max(1 + d.amt, 0.2);
+        const lead = hw * st * (1 + 0.25 * Math.min(Math.max(d.amt, 0), 1)), trail = hw * st;
+        if (d.dx > 0) (L = cx - trail), (R = cx + lead);
+        else (L = cx - lead), (R = cx + trail);
+      }
+      const v = Math.round((1 - Math.min(1, k * 10)) * 1000) / 1000; // = shader coverage kA
+      // the glass is a stadium, so the mask is too (a straight band cut the
+      // DOM labels in a visible box beside the curved rim): SVG alpha mask,
+      // 1 outside the glass, v inside; generous 8 px margin so focus rings
+      // outside the bar are not clipped
+      const gr = indicator.mover && indicator.mover._rect ? indicator.mover._rect(false) : null;
+      const gy = gr ? gr.y - a.top : b.top - a.top, gh = gr ? gr.h : b.height;
+      const MW = a.width + 16, MH = a.height + 16, sx = L + 8, sy = gy + 8, sw = Math.max(0, R - L), rr = Math.min(sw, gh) / 2;
+      const r2 = (n) => Math.round(n * 100) / 100;
+      const stad = `M${r2(sx + rr)} ${r2(sy)}H${r2(sx + sw - rr)}A${r2(rr)} ${r2(rr)} 0 0 1 ${r2(sx + sw - rr)} ${r2(sy + gh)}H${r2(sx + rr)}A${r2(rr)} ${r2(rr)} 0 0 1 ${r2(sx + rr)} ${r2(sy)}Z`;
+      const svg = `<svg xmlns='http://www.w3.org/2000/svg' width='${r2(MW)}' height='${r2(MH)}'><path fill-rule='evenodd' d='M0 0H${r2(MW)}V${r2(MH)}H0Z${stad}'/><path fill-opacity='${v}' d='${stad}'/></svg>`;
+      const g = `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
+      Object.assign(el.style, { maskImage: g, webkitMaskImage: g, maskSize: "calc(100% + 16px) calc(100% + 16px)", webkitMaskSize: "calc(100% + 16px) calc(100% + 16px)", maskPosition: "-8px -8px", webkitMaskPosition: "-8px -8px", maskRepeat: "no-repeat", webkitMaskRepeat: "no-repeat", maskClip: "no-clip", webkitMaskClip: "no-clip" });
+      masked = true;
+      raf = requestAnimationFrame(track);
+    }
+    const kick = () => { if (!raf) raf = requestAnimationFrame(track); };
+    const act = liq.activate;
+    const lens = () => {
+      if (indicator.slab && typeof engine.setContentLens === "function") try { engine.setContentLens(indicator.slab, lensOpts()); } catch (e) {}
+    };
+    liq.activate = (v) => {
+      if (v && (!on || bar.slab !== slab)) paint();
+      if (v) lens();
+      act(v);
+      kick();
+    };
+    const mv = indicator.mover;
+    if (mv) {
+      const user = mv.onStep;
+      mv.onStep = (m) => { if (user) user(m); kick(); };
+    }
+
+    // label text / selection / classes (the pill's own per-frame writes and
+    // our mask are ignored)
+    const mo = new MutationObserver((recs) => {
+      for (const r of recs) if (r.type === "childList" || (r.target !== indicator.el && r.target !== el)) return repaint();
+    });
+    mo.observe(el, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ["aria-selected", "class", "hidden", "disabled"] });
+    const ro = new ResizeObserver(repaint);
+    ro.observe(el);
+    for (const t of tabsOf()) ro.observe(t);
+    const dark = matchMedia("(prefers-color-scheme: dark)");
+    dark.addEventListener("change", repaint);
+    window.addEventListener("resize", repaint);
+    if (document.fonts) {
+      document.fonts.addEventListener("loadingdone", repaint);
+      document.fonts.ready.then(repaint);
+    }
+    repaint();
+    // live tuning: tabs.tune({...}) merges, re-applies and repaints;
+    // tabs.tuneValues() → current values; tabs.pin(true) holds the bubble
+    // mid-travel between the selected tab and its neighbour (inspection).
+    let pinned = false;
+    // opts.instant (test harness): a pinned bubble lands at once (no springs),
+    // so a frame can be rendered and read back synchronously
+    c.tune = (v = {}, opts = {}) => {
+      for (const k of Object.keys(TAB_TUNE)) if (Number.isFinite(+v[k])) T[k] = +v[k];
+      mv.liquidRound = T.round;
+      mv.liquidGrowY = T.growY;
+      mv.liquidClampX = T.clampX;
+      mv.liquidEndOverhang = T.endOverhang;
+      liq.set({ scale: T.scale, active: activeOf(), growStiffness: T.grow, releaseStiffness: T.release });
+      lens();
+      lastDx = null;
+      anchor();
+      paint();
+      if (pinned) c.pin(true, c._pin, opts.instant);
+      return { ...T };
+    };
+    c.tuneValues = () => ({ ...T });
+    c.glassRect = () => mv._rect(false); // bubble box in viewport px (test harness)
+    c.pin = (onPin, frac = 0.5, instant = false) => {
+      c._pin = onPin ? frac : null; // relayout re-pins instead of snapping to the tab
+      const tabs = tabsOf(), cur = tabs.find((x) => x.getAttribute("aria-selected") === "true") || tabs[0];
+      pinned = !!onPin;
+      if (pinned) {
+        const nb = tabs[tabs.indexOf(cur) + 1] || tabs[tabs.indexOf(cur) - 1] || cur;
+        const x = cur.offsetLeft + (nb.offsetLeft - cur.offsetLeft) * frac, w = cur.offsetWidth + (nb.offsetWidth - cur.offsetWidth) * frac;
+        paint();
+        lens();
+        if (instant) {
+          mv.set({ a: 1, x, w });
+          shiftColors(true);
+          lastDx = null;
+          anchor();
+          paint();
+        } else {
+          act(true);
+          mv.to({ x, w }, { stiffness: 300, damping: 1 });
+        }
+      } else {
+        act(false);
+        mv.to({ x: cur.offsetLeft, w: cur.offsetWidth }, { stiffness: 360, damping: 0.55 });
+      }
+      kick();
+    };
+    c._cleanup.push(() => {
+      mo.disconnect();
+      ro.disconnect();
+      dark.removeEventListener("change", repaint);
+      window.removeEventListener("resize", repaint);
+      if (document.fonts) document.fonts.removeEventListener("loadingdone", repaint);
+      cancelAnimationFrame(queued);
+      cancelAnimationFrame(raf);
+      unmask();
+      if (slab) try { engine.setSlabContent(slab, null); } catch (e) {}
+    });
   }
 
   // ----------------------------------------------------------------- css ----
@@ -1274,7 +1744,8 @@ html.lg-debug .lg-ui-host{outline:1px solid #00ff00!important;outline-offset:-1p
       });
       const mv = new Mover(thumbEl, thumb);
       thumb.mover = mv;
-      const liq = makeLiquid(mv, thumb, { scale: 1.3 });
+      // o.thumbRest / o.thumbActive: the thumb's REST and lens (ACTIVE) look
+      const liq = makeLiquid(mv, thumb, { scale: 1.3, rest: o.thumbRest, active: o.thumbActive });
       const maxX = () => Math.max(0, (track.size.w || host.offsetWidth) - (thumb.size.w || thumbEl.offsetWidth) - 4);
       const liqStep = mv.onStep;
       mv.onStep = (mm) => {
@@ -1345,6 +1816,9 @@ html.lg-debug .lg-ui-host{outline:1px solid #00ff00!important;outline-offset:-1p
         if (input) return;
         if (suppressClick) { e.preventDefault(); return; }
         if (disabled()) return;
+        // o.lensOnSwitch: keyboard / click switches also show the lens while
+        // the thumb slides (pointer presses already do)
+        if (o.lensOnSwitch && !drag) { liq.activate(true); setTimeout(() => liq.activate(false), 220); }
         setChecked(!checked);
       };
       c.listen(el, "click", onClick);
@@ -1489,7 +1963,21 @@ html.lg-debug .lg-ui-host{outline:1px solid #00ff00!important;outline-offset:-1p
       });
       const mv = new Mover(ind, indicator);
       indicator.mover = mv;
-      const liq = makeLiquid(mv, indicator, { scale: 1.18, rest: { tint: 0.16, frost: 6, blur: 0.8 } });
+      const rc = !!o.refractContent;
+      // refractContent look: TAB_TUNE defaults < o.tune < legacy content* options
+      const T = rc ? { ...TAB_TUNE, ...(o.tune || {}) } : null;
+      if (rc) for (const [k, v] of [["scale", o.contentScale], ["round", o.contentRound], ["hold", o.contentHold], ["refract", o.contentRefract], ["dispersion", o.contentDispersion]]) if (v !== undefined) T[k] = v;
+      const activeOf = () => ({ contentMix: 1, dispersion: T.dispersion, refract: T.refract, tint: T.tint, ...(T.frost >= 0 ? { frost: T.frost } : {}), ...(T.tintAmount >= 0 ? { tintAmount: T.tintAmount } : {}), specular: T.specular, specularAngle: -90, shadow: { dark: T.shadowDark, spread: T.shadowSpread, thick: T.shadowThick } });
+      const liq = makeLiquid(mv, indicator, {
+        // content lens: the pill bulges past the bar's outline (iOS 26 style)
+        scale: rc ? T.scale : 1.18,
+        rest: { tint: 0.16, frost: 6, blur: 0.8, ...(rc ? { contentMix: 0, specular: 0.55, specularAngle: -45 } : null) },
+        active: rc ? activeOf() : undefined,
+        growStiffness: rc ? T.grow : undefined,
+        releaseStiffness: rc ? T.release : undefined,
+      });
+      c.barSurface = bar;
+      if (rc) (mv.liquidRound = T.round), (mv.liquidGrowY = T.growY), (mv.liquidClampX = T.clampX), (mv.liquidEndOverhang = T.endOverhang), tabContent(c, el, bar, indicator, liq, tabsOf, o, T, activeOf);
       let selected = null;
       let engineDrive = null; // decided at first move
 
@@ -1523,7 +2011,7 @@ html.lg-debug .lg-ui-host{outline:1px solid #00ff00!important;outline-offset:-1p
           // Travel = brief ACTIVE pulse + wobbly arrival.
           liq.activate(true);
           clearTimeout(c._relT);
-          c._relT = setTimeout(() => { if (!scrub) liq.activate(false); }, 180);
+          c._relT = setTimeout(() => { if (!scrub) liq.activate(false); }, rc ? T.hold : 180);
           mv.to(v, { stiffness: 360, damping: REDUCED.matches ? 1 : 0.55 });
         }
         else if (mv.moving()) mv.to(v, { stiffness: 600, damping: 1 });
@@ -1612,8 +2100,12 @@ html.lg-debug .lg-ui-host{outline:1px solid #00ff00!important;outline-offset:-1p
           try { el.setPointerCapture(e.pointerId); } catch (err) {}
           liq.activate(true);
         }
-        const maxX = el.clientWidth - mv.get("w") - 4;
-        mv.to({ x: clamp(scrub.sx + dx, 4, Math.max(4, maxX)) }, { stiffness: 900, damping: 0.6 });
+        // Clamp the CENTRE so the lensed bubble (round x height wide, centred
+        // on the pill) can reach both bar ends whatever the origin tab's width.
+        // Clamping the pill box let only a narrow origin (Home) reach the ends.
+        const w = mv.get("w"), bw = mv.liquidRound ? Math.min(w, mv.get("h") * mv.liquidRound) : w;
+        const minX = 4 - (w - bw) / 2, maxX = el.clientWidth - 4 - (w + bw) / 2;
+        mv.to({ x: clamp(scrub.sx + dx, minX, Math.max(minX, maxX)) }, { stiffness: 900, damping: 0.6 });
       });
       const endScrub = (e) => {
         if (!scrub || (e && e.pointerId !== scrub.id)) return;
@@ -1637,8 +2129,8 @@ html.lg-debug .lg-ui-host{outline:1px solid #00ff00!important;outline-offset:-1p
       const tabs = tabsOf();
       const initial = tabs.find((t) => t.getAttribute("aria-selected") === "true") || tabs.find((t) => t.dataset.value === el.dataset.value) || tabs[0];
       select(initial, { animate: false, fire: false });
-      c._resized = () => { if (!scrub && selected) moveTo(selected, false); };
-      c.relayout = () => { if (!scrub && selected) moveTo(selected, false); };
+      c._resized = () => { if (c._pin != null && c.pin) return c.pin(true, c._pin); if (!scrub && selected) moveTo(selected, false); };
+      c.relayout = () => { if (c._pin != null && c.pin) return c.pin(true, c._pin); if (!scrub && selected) moveTo(selected, false); };
       c._modeChanged = (s) => { if (s === indicator) { engineDrive = null; if (selected) moveTo(selected, false); } };
       return c;
     };

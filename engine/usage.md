@@ -305,3 +305,90 @@ Accessibility is built in: native buttons, `role="switch"` with `aria-checked`, 
 - Verified (Chrome, localhost): the Quick start pattern (engine + `LiquidGlassUI.mount()` + `attach`, canvas background) reaches `stats.backend === "webgpu"`, draws all slabs, 0 GPU errors, no console errors.
 - TODO(confirm): `backdrop:"dom"` on non-fixed hosts inside nested stacking contexts was reported flaky (G6); components fall back to CSS glass there.
 - TODO(confirm): tier/mobile texture numbers come from G2's report.
+
+## Slab content: glass that bends its own surface (tab-pill lens)
+
+`engine.setSlabContent(slabOrHost, canvas | null, { pad })` registers a 2D canvas
+that is painted ON a slab's surface (for tabs: the bar's rim and labels). The
+canvas covers the slab's rect grown by `pad` CSS px; draw it at
+`devicePixelRatio`. Call `engine.refreshSlabContent(slab)` after repainting.
+The slab itself, or any child glass (`parentSlab`), samples it through the real
+glass shader (same refract / curve / dispersion offsets as the backdrop) with
+weight `contentMix` (param, 0..1, default 0 = off). Content pixels are drawn
+opaque even on see-through slabs (DOM underlays). All canvases share one atlas
+texture, re-uploaded only on refresh. `engine.capabilities.slabContent` tells
+you it is available (WebGPU renderer only; the fallbacks ignore it).
+
+Tabs use it with `ui.tabs(el, { refractContent: true })`: the pill's ACTIVE
+state raises `contentMix` to 1 and grows to `contentScale` (default 1.7, so it
+bulges past the bar's outline) with `contentRefract` (1.6) and
+`contentDispersion` (1.1, rim band only). A click holds the ACTIVE pulse for `contentHold` ms
+(420). While active, the pill becomes a short bubble (`contentRound`: width =
+1.55 x height, centred on the pill). The content lens uses the SAME sign as the backdrop refraction: a convex lens
+samples toward the centre (sample = p - n * S, S >= 0, n = outward normal), so
+interior content is dragged out and stretched across the rim band, and nothing
+from beyond the edge is pulled in. The centre is flat (about 1.0x). S grows as
+t^2 over a rim band of 0.55 x short half-edge, with slope at most 0.95 (no
+fold). Dispersion splits only that band. Strength scales with `contentMix`.
+Debug: `{contentDebug:true}` or `window.LG_CONTENT_DEBUG = 1` before the tabs
+are built paints a test pattern (grid, red horizontal bar, blue vertical bars)
+instead of the labels. The canvas
+also paints the page colour around the bar (`contentBackdrop`: CSS colour or
+`false`), so where the bubble overhangs the bar it shows the page. DOM labels stay; inside the pill they are
+cross-faded to `1 - min(1, 10 x contentMix)` (= shader coverage) with a mask on the bar (removed at rest), so
+there is never a doubled label. `contentRim` = CSS colour or `false` (default:
+bar text colour at 28 %). Repaints on label/selection/class change, resize,
+DPR change, colour-scheme change and font load. Off by default.
+The lens rim has a thin dark outline with a narrow colour fringe inside it
+(fringe width scales with dispersion), and the active state adds a small lift
+(`tint` 0.045), so the bubble reads as glass.
+The hidden-label region follows the engine's velocity stretch (slab.deform).
+
+### Live tuning of the tab content lens
+- `engine.setContentLens(slabOrHost, {band, bend, falloff, zoom, fringe, fringeWidth, outline, outlineWidth})`: per-slab lens shape and rim look. Changes apply live; `null` resets to the defaults (`CONTENT_LENS`).
+- `ui.tabs(el, {refractContent: true, tune: {...}})` takes the initial values. `tabs.tune({...})` changes them live (no reload), `tabs.tuneValues()` returns the current values, and `tabs.pin(true|false)` holds or releases the bubble mid-travel.
+- Keys (defaults = "Reference-like"):
+  - lens: band .7, bend .47 (rim slope = falloff × bend; keep it under 1 or the lens folds), falloff 2, zoom .02
+  - rim: fringe .8, fringeWidth 1.6, outline .55, outlineWidth 1.1
+  - glass: refract 1.6, dispersion 1.4, tint .07, specular .8 (top edge)
+  - drop shadow: shadowDark .22, shadowSpread .7, shadowThick 3
+  - shape and timing: scale 1.7, round 1.55, hold 420 ms, grow 520 / release 300 (spring stiffness)
+  - canvas: rim .45 (bar outline alpha), overhang 1 (page band alpha)
+- Experiments (off by default): `growY` (extra vertical growth while active, 1 = off); `barShrink` (content minified toward the pill centre inside the lens, 0 = off; engine lens key); `counterZoom` (magnifies the centre back, fading out over the rim band, 0 = off; engine lens key). `tabs.barSurface` exposes the bar surface (`.slab`) so tools can `engine.update` the bar glass.
+- Test-only hook: `window.LG_CONTENT_SCENE = (ctx, w, h) => {...}` replaces the painted labels with a synthetic scene. It is meant for automated visual tests.
+- `colorShift` (tune, 0..1, default 1): while the pill moves, each tab's label colour blends between the neutral and selected CSS colours by the pill's overlap with that tab (smoothstep of the mover footprint, the same value that drives the glass). The colour is applied inline to the DOM tabs and repainted into the lens content, so the copies inside and outside the bubble match. At rest the inline colours are removed, so the CSS colours are exact. `0` gives the old hard swap. `tabs.pin(true, frac)` holds the bubble at `frac` of the way to the next tab; relayout keeps it pinned. The test scene hook receives the weights: `LG_CONTENT_SCENE(ctx, w, h, weights)`.
+- `tabs.tune(values, {instant: true})` (test harness): a pinned bubble lands at once with no springs, so one frame can be rendered and read back synchronously. `tabs.glassRect()` returns the bubble's box in viewport px. `tabs.pin(true, frac)` keeps its fraction across `tune()` and relayout.
+
+## See-through tab pill and toggle lens
+
+Added options, all off by default:
+
+| Option | Where | Effect |
+|---|---|---|
+| `seeThrough` 0..1 | tabs `tune` | The pill lets the live page through, resting and lensed. The bar is cut out under the pill (canvas glass and DOM underlay), so the bar's straight edge cannot show through. With `domRefraction`, the pill gets its own DOM lens and bends the page too. |
+| `restDim` 0..1 | tabs `tune` | Darkens the pill body at rest, fading out as the lens comes on. |
+| `parentBody` 0..1 | tabs `tune` | How much of the bar's frost and tint the lensed pill re-applies. |
+| `lensOpaque` 0/1 | tabs `tune` | 1 hides the real, unbent bar edge behind the lensed pill. |
+| `clampX`, `endOverhang`, `fringeSoft` | tabs `tune` | Keep the bubble inside the bar ends, let it pass them, soften the colour split. |
+| `thumbRest`, `thumbActive`, `lensOnSwitch` | `ui.toggle` options | Resting and lens looks for the thumb; show the lens on click and keyboard switches too. |
+
+## Findings (bugs fixed and their causes)
+
+- **Double edge on the pill:** `lensOpaque: 0` showed the straight bar edge next to the bent copy of it. Keep it 1, or use `seeThrough`, which cuts the bar out instead. A bent arc at the bar ends is a separate thing and is still there.
+- **Colour flicker and jitter after a move:** the release spring (damping 0.5) dipped below zero and sprang back, switching the lens on again for about 200 ms. It now stays at rest once it gets there.
+- **No motion after destroying and recreating the engine:** the module-level spring loop stayed hooked to the first engine. It now re-hooks to each new engine and keeps a `requestAnimationFrame` backstop.
+- **Drag could not pass the bar ends from some tabs:** the drag clamped the origin tab's box, which is wider than the bubble for wide tabs. It now clamps the pill's centre by the bubble width.
+- **Looks like plain frosted glass:** blur hides the bend. On a 44 px bar, `frost` about 1.2 to 2 with `refract` .45 shows it; `refract` .9 tore the text.
+- **Jagged bent text:** `feDisplacementMap` samples nearest-neighbour. The DOM lens map is drawn at device resolution and the filter ends with a 0.6 px blur.
+
+## Method notes
+
+- Commit and tag each approved look before the next change; change one thing per commit.
+- Test with real mouse input, from every tab, after navigation, and after turning the engine off and on. A fresh-load test misses these bugs.
+- Compare resting and pinned frames against the tagged version by pixel hash.
+
+## Still open
+
+- Pixelation was reported by eye on one machine and not reproduced in headless Chrome.
+- The click overshoot stretch is sometimes missing after the engine is recreated.
+- Not yet tried on phones, Safari or Firefox.
